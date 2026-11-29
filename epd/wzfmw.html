@@ -234,7 +234,7 @@
           <tr><td class="k">存储</td><td>512 KB SPI flash，双 bank 布局，升级只写非运行 bank</td></tr>
           <tr><td class="k">面板</td><td>HINK-E0213A41-FPC（IL3897）104×212 物理 / 212×104 横屏；兼容 OPM021B1（IL3895 / SSD1673A）122×250，按 flash 里的板级记录自动切换</td></tr>
           <tr><td class="k">刷新策略</td><td>分钟变化局部刷新；切页、跨天、对时、升级结果走双遍整刷；周期性整刷只在时钟页的整点发生</td></tr>
-          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，晶振精度约 ±20 ppm（≈1.7 秒/天），配套工具可逐板标定到 10 ppm 级；系数与时区掉电保存</td></tr>
+          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，出厂已按实测节拍标定，日差不做任何调整通常只有几秒；网页工具里填「每天差几秒」即可逐板微调到 ±2 ppm 级。系数与时区掉电保存</td></tr>
           <tr><td class="k">蓝牙</td><td>一个自定义 GATT 服务，7 条特征分管 升级 / 图像 / 状态 / 对时 / 命令；广播名 <code>WZHM213_XXXX</code>（MAC 后四位），多台同款可区分</td></tr>
           <tr><td class="k">固件体积</td><td>当前构建 75 180 B（约 74 KB），占 19 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
         </tbody>
@@ -250,7 +250,8 @@
         <div class="step">
           <div class="n">2</div>
           <h4>对时</h4>
-          <p>点「对时」写入当前时间；勾选「自动校正走时误差」后，工具会静置采样并用回归算出本机系数写回设备。</p>
+          <p>点「仅对时」写入当前时间。觉得走得快慢，就在「走时校准」里填「相隔几天、一共差几秒」，
+            点一下即可，设备自己改走时速率再拨准。</p>
         </div>
         <div class="step">
           <div class="n">3</div>
@@ -278,12 +279,13 @@
             需要用 SWD / 烧录器整片写入，不走蓝牙。
           </p>
           <div class="dl-meta">
+            <span class="dl-tag">v1.0.1</span>
             <span class="dl-tag">512 KB · 整片</span>
             <span class="dl-tag">含 bootloader</span>
-            <span class="dl-tag">更新于 2026-11</span>
+            <span class="dl-tag">更新于 2026-11-29</span>
           </div>
-          <a class="dl-btn" href="HM2.13_v1.0.0_full.bin" download>⬇ 下载整片镜像</a>
-          <div class="dl-file">HM2.13_v1.0.0_full.bin</div>
+          <a class="dl-btn" href="HM2.13_v1.0.1_full.bin" download>⬇ 下载整片镜像</a>
+          <div class="dl-file">HM2.13_v1.0.1_full.bin</div>
         </div>
         <div class="dl-card">
           <div class="dl-info">
@@ -298,12 +300,13 @@
             日常升级用这个，不用拆机、不用接线。
           </p>
           <div class="dl-meta">
+            <span class="dl-tag">v1.0.1</span>
             <span class="dl-tag">76 KB · 19 扇区</span>
             <span class="dl-tag">蓝牙推送</span>
-            <span class="dl-tag">更新于 2026-11</span>
+            <span class="dl-tag">更新于 2026-11-29</span>
           </div>
-          <a class="dl-btn alt" href="HM2.13_v1.0.0_ota.eslota" download>⬇ 下载 OTA 包</a>
-          <div class="dl-file">HM2.13_v1.0.0_ota.eslota</div>
+          <a class="dl-btn alt" href="HM2.13_v1.0.1_ota.eslota" download>⬇ 下载 OTA 包</a>
+          <div class="dl-file">HM2.13_v1.0.1_ota.eslota</div>
         </div>
       </div>
       <div class="note">
