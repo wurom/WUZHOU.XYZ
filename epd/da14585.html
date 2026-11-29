@@ -83,6 +83,15 @@ code,.mono{font-family:var(--mono);font-size:12px}
 .card > h3 .tag{font-size:10px;font-weight:600;padding:2px 7px;border-radius:6px;
   background:var(--brand-soft);color:var(--brand)}
 .card > .sub{margin:0 0 16px;font-size:12px;color:var(--muted)}
+/* 折叠卡：<details class="card adv"> 用，默认收起，标题行可点 */
+details.card > summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--muted);
+  list-style:none;display:flex;align-items:center;gap:8px;user-select:none}
+details.card > summary::-webkit-details-marker{display:none}
+details.card > summary::before{content:'▸';font-size:11px;transition:.15s;display:inline-block}
+details.card[open] > summary::before{transform:rotate(90deg)}
+details.card[open] > summary{color:var(--text);margin-bottom:14px}
+details.card > h4{margin:0 0 10px;font-size:12px;font-weight:650;color:var(--text)}
+details.card > .sub{margin:0 0 16px}
 .grid{display:grid;gap:16px}
 .g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
 .g3{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
@@ -315,7 +324,7 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
             </div>
             <div class="field">
               <label>连接后自动对时</label>
-              <label class="chk"><input type="checkbox" id="autoSync"> 每次连接成功立即写入本机时间</label>
+              <label class="chk"><input type="checkbox" id="autoSync"> 设备断电重启后（未对时）自动写入本机时间</label>
               <span class="hint">默认关闭：写入时间会触发一次约 2 s 的整屏刷新，和下面的自动补写号码叠在一起，屏幕连闪两下很像「设备重启了」。需要时手动勾选，或点「对时」按钮单次执行。</span>
             </div>
           </div>
@@ -363,55 +372,94 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
 
       <!-- ================= 对时 ================= -->
       <section class="page" data-page="time">
-        <div class="grid g2">
-          <div class="card">
-            <h3>本机时间</h3>
-            <p class="sub">写入的是 UTC Unix 秒；设备按时区换算成本地时间显示。</p>
-            <div class="stat accent" style="margin-bottom:14px">
-              <div class="k">当前时刻</div>
-              <div class="v tabnum" id="hostClock" style="font-size:34px;letter-spacing:1px">--:--:--</div>
-              <div style="font-size:12px;color:var(--muted)" id="hostDate">—</div>
+        <div class="card">
+          <h3>走时校准 <span class="tag" id="calTag">未对时</span></h3>
+          <p class="sub">
+            只做两件事：<b>想起来的时候对一次时</b>，<b>过一天再点一次校准</b>。
+            校准会把这段时间攒下的误差折算进<b>断开态折算系数</b>（掉电保留）并把 ppm 归零，
+            所以整机只有<b>一个</b>可调量 —— 不用自己算 ppm，也不用守着页面等观测窗口。
+          </p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:14px">
+            <div class="stat">
+              <div class="k">断开态折算系数（日常走时用这个）</div>
+              <div class="v tabnum" id="tickIdleNow" style="font-size:22px">等待读取</div>
+              <div style="font-size:12px;color:var(--muted)" id="tickNow">连接态 等待读取</div>
             </div>
-            <dl class="kv" style="margin-bottom:16px">
-              <dt>Unix 秒</dt><dd id="hostUnix">—</dd>
-              <dt>时区</dt><dd id="hostTz">UTC+8</dd>
-            </dl>
-            <button class="btn primary" id="btnSync" disabled>同步到设备</button>
+            <div class="stat accent">
+              <div class="k">设备比真实时钟</div>
+              <div class="v tabnum" id="calErr" style="font-size:22px">—</div>
+              <div style="font-size:12px;color:var(--muted)" id="calRate">—</div>
+            </div>
           </div>
-
-          <div class="card">
-            <h3>晶振校准</h3>
-            <p class="sub">软件 RTC 靠 1 Hz tick 累加，ppm 补偿不需要浮点。例：每天快 2 秒 → ppm ≈ −23。</p>
-            <div class="field" style="margin-bottom:12px">
-              <label>每天误差（秒，快为正 / 慢为负）</label>
-              <input type="number" id="drift" value="0" step="0.1">
-            </div>
-            <div class="stat" style="margin-bottom:14px">
-              <div class="k">换算 ppm</div><div class="v tabnum" id="ppmCalc">0</div>
-            </div>
-            <div class="field">
-              <label>手动指定 ppm（−500 .. 500）</label>
-              <input type="number" id="ppmManual" value="0" min="-500" max="500">
-            </div>
-            <label class="chk" style="margin-top:10px"><input type="checkbox" id="useCalc" checked> 使用上面的换算结果</label>
+          <dl class="kv" style="margin-bottom:14px">
+            <dt>测速基准</dt><dd id="calBase">未建立 — 先点一次「仅对时」</dd>
+            <dt>ppm 补偿</dt><dd id="calPpmNow">—</dd>
+          </dl>
+          <div class="btn-row">
+            <button class="btn primary" id="btnCalApply" disabled>校准并校时</button>
+            <button class="btn" id="btnCalSync" disabled>仅对时</button>
+          </div>
+          <div class="notice" id="calNote">
+            第一次用：点【仅对时】把误差清零并开始计时 → 正常用 <b>1 天以上</b> → 回来点【校准并校时】。
+            一天窗口下即使误差只读到 0.1 秒，折算精度也优于 2 ppm（每月 &lt; 5 秒），一轮就到位；
+            此后每半年到一年补一次即可。<b>校准不写固件、不改 bootloader</b>，只改 RTC1 里的一个系数。
           </div>
         </div>
 
         <div class="card">
-          <h3>自动走时校正</h3>
-          <p class="sub">对时后自动观测设备与本机的时间差，回归出漂移并写回 ppm，再重新对时继续观测，闭环收敛。</p>
+          <h3>对时</h3>
+          <p class="sub">把设备拨到准确时刻。日常用上面那张卡的【仅对时】就行；这里用于指定具体时刻或纠正时区。</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:14px">
+            <div class="stat accent">
+              <div class="k">本机当前时刻</div>
+              <div class="v tabnum" id="hostClock" style="font-size:28px;letter-spacing:1px">--:--:--</div>
+              <div style="font-size:12px;color:var(--muted)" id="hostDate">—</div>
+            </div>
+            <div class="field"><label>Unix 秒（可选）</label>
+              <input type="number" id="manUnix" placeholder="留空 = 本机时间"></div>
+            <div class="field"><label>时区</label>
+              <input type="number" id="manTz" value="8" min="-12" max="14"></div>
+          </div>
+          <dl class="kv" style="margin-bottom:14px">
+            <dt>Unix 秒</dt><dd id="hostUnix">—</dd>
+            <dt>时区</dt><dd id="hostTz">UTC+8</dd>
+          </dl>
+          <div class="btn-row">
+            <button class="btn primary" id="btnSync" disabled>对到本机时间</button>
+            <button class="btn" id="btnManualSync" disabled>写入指定时刻</button>
+            <button class="btn" id="btnTimeQuery" disabled>读取设备时间</button>
+          </div>
+          <div class="notice">写时刻只拨指针，<b>不改走时速率、也不改 ppm</b>——速率统一由「走时校准」管。
+            断电后软件 RTC 会丢失，重新连接时控制台可自动对时。</div>
+        </div>
+
+        <details class="card adv">
+          <summary>高级：手动填 ppm / 连续观测校准</summary>
+          <p class="sub">
+            正常用法不需要打开这里。点过上面的一键校准后，ppm 应为 0，断开态系数就是这台设备的真实值。
+            下面的东西是兜底：<b>手动 ppm</b> 用于你已经知道确切 ppm 时直接写；<b>连续观测</b> 是上一版的做法，
+            要占着页面 10~30 分钟、而且只测得到<b>连接态</b>，日常精度不如一键校准。
+          </p>
+
+          <h4>按每天误差换算 ppm</h4>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:12px">
-            <label class="chk"><input type="checkbox" id="acalEnable" checked> 对时后自动校正走时误差</label>
+            <div class="field"><label>每天误差（秒，快为正 / 慢为负）</label>
+              <input type="number" id="drift" value="0" step="0.1"></div>
+            <div class="field"><label>手动指定 ppm（−500 .. 500）</label>
+              <input type="number" id="ppmManual" value="0" min="-500" max="500"></div>
+          </div>
+          <div class="stat" style="margin-bottom:12px">
+            <div class="k">换算 ppm</div><div class="v tabnum" id="ppmCalc">0</div>
+          </div>
+          <label class="chk" style="margin-bottom:6px"><input type="checkbox" id="useCalc" checked> 使用上面的换算结果</label>
+
+          <h4 style="margin-top:20px">连续观测校准（上一版做法）</h4>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:12px">
+            <label class="chk"><input type="checkbox" id="acalEnable"> 对时后自动校正走时误差</label>
             <div class="field"><label>观测窗口</label><select id="acalWindow">
               <option value="10">10 分钟（±50 ppm）</option>
               <option value="20" selected>20 分钟（±25 ppm）</option>
               <option value="30">30 分钟（±15 ppm）</option></select></div>
-          </div>
-          <div class="stat" style="margin-bottom:12px">
-            <div class="k">设备 tick 折算系数（RTC1，掉电保留）</div>
-            <div class="v tabnum" id="tickNow">等待读取</div>
-            <div class="v tabnum" id="tickIdleNow" style="font-size:15px;opacity:.75">
-              断开态 等待读取</div>
           </div>
           <div class="bar-label"><span id="acalState">等待对时</span><span id="acalDrift">—</span></div>
           <div class="bar"><i id="acalBar"></i></div>
@@ -419,32 +467,10 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
             <button class="btn" id="btnAcalNow" disabled>立即结算</button>
             <button class="btn ghost" id="btnAcalReset" disabled>重新开始</button>
           </div>
-          <div class="notice">对时/切页会触发约 6.5 s 双遍整刷，期间 unix 不推进，紧接测量会得到假值；
-            自动观测先静置 <b>30 s</b> 再建基准。ppm 是「每秒攒分数、满 1e6 µs 才补 1 秒」的离散补偿，
-            范围 ±500，只能吸收逐板微调。<b>大比例误差由网页直接改写 tick 折算系数</b>（0.001 ms 精度，
-            写进 RTC1 掉电保留），再重新对时建基准继续闭环；超出 50..200 ms/tick 的荒谬结果只告警不写。
-            <br><b>连接态与断开态是两个不同的系数</b>：连着的时候协议栈把 100 ms 定时器按 30.8 kHz 折算成约
-            94 ms，断开之后按真实 32.768 kHz 走约 100 ms，比值 1.064，一个系数不可能两态同时准。
-            本页自动校正只标<b>连接态</b>（它必须在连着的状态下测）；台钟日常待机是断开态，
-            那个系数要用命令行 <code>python tools/ble_client.py calidle --minutes 20 --apply</code>
-            断开静置标定。</div>
-        </div>
-
-        <div class="card">
-          <h3>手动对时</h3>
-          <p class="sub">留空则使用本机当前时间。时区范围 −12 .. +14，设备默认 UTC+8。</p>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:14px">
-            <div class="field"><label>Unix 秒（可选）</label><input type="number" id="manUnix" placeholder="留空 = 本机时间"></div>
-            <div class="field"><label>时区</label><input type="number" id="manTz" value="8" min="-12" max="14"></div>
-            <div class="field"><label>ppm</label><input type="number" id="manPpm" value="0" min="-500" max="500"></div>
-          </div>
-          <div class="btn-row">
-            <button class="btn primary" id="btnManualSync" disabled>写入时间</button>
-            <button class="btn" id="btnTimeQuery" disabled>读取设备时间</button>
-          </div>
-          <div class="notice">断电后软件 RTC 会丢失，重新连接时控制台可自动对时。若要把校准值持久化到 flash，
-            在固件里实现 <code>esl_rtc_io_t.save_cal/load_cal</code> 并调用 <code>esl_app_rtc_setup()</code>。</div>
-        </div>
+          <div class="notice">连接态与断开态是两个不同的系数：连着的时候协议栈把 100 ms 定时器按 30.8 kHz
+            折算成约 94 ms，断开之后按真实 32.768 kHz 走约 100 ms。这里只能测到前者，而台钟 99.9% 的时间
+            是断开待机。所以它只适合粗调；精调请用上面的一键校准。</div>
+        </details>
       </section>
 
       <!-- ================= 挪车号码 ================= -->
@@ -719,7 +745,7 @@ const S = {
   devicePhone:'', phoneSaved:null,
   /* 校准输入是否被用户改过：没改过就一律沿用设备当前值。
    * 否则网页点一次「对时」就会把 CLI 标定的 ppm/时区清成默认 0/8。 */
-  ppmTouched:false, tzTouched:false, manPpmTouched:false,
+  ppmTouched:false, tzTouched:false,
   lastSig:null,      /* 上一次状态快照的关键字段签名，只用于日志去抖 */
   logs:[], logFilter:'all', logQuery:'', logSeq:0,
   page:'overview'
@@ -949,7 +975,13 @@ async function connect(){
     /* 两项兜底默认关闭：连接瞬间连发「对时 + 补写号码」会排两次整刷，
      * 屏幕连闪两下，现场极易被误认成设备重启。即便用户主动勾上，
      * 也串行执行并留出一次整刷的间隔，不与首帧渲染抢 BLE 栈。 */
-    if($('autoSync').checked && S.page!=='ota'){
+    /* 只在「设备自己没对过时」时才自动写时间（典型场景：断电重启后软件 RTC
+     * 回到编译时刻）。以前是每次连上都写，后果有两个：
+     *   ① 每次打开网页就把误差清零，用户看到的「每天快 8 秒」永远复现不了；
+     *   ② 「走时校准」的基准被反复重置，累计误差永远是 0，校准按钮永远灰。
+     * 要主动对齐请用对时页的【仅对时】，那是显式操作。 */
+    if($('autoSync').checked && S.page!=='ota' &&
+       !(S.status && (S.status.flags&FLAG.RTC))){
       await sleep(400);
       await syncTime();
       if($('autoPushPhone').checked) await sleep(2500);
@@ -985,7 +1017,7 @@ function onDisconnected(){
         imgCtrl:null,imgData:null,imgNtf:null};
   S.status=null;
   S.lastSig=null;
-  S.ppmTouched=false; S.tzTouched=false; S.manPpmTouched=false;
+  S.ppmTouched=false; S.tzTouched=false;
   /* 断开后设备画布内容未知（可能被别的页覆盖），XOR 基帧作废。 */
   S.lastFrame=null;
   setConnected(false);
@@ -1042,8 +1074,8 @@ function applyStatus(v){
     $('ppmManual').value=st.ppm;
     $('ppmCalc').textContent=st.ppm;
   }
-  if(!S.manPpmTouched) $('manPpm').value=st.ppm;
   if(!S.tzTouched) $('manTz').value=st.tz;
+  calRefresh(st);
   $('statusTag').textContent='已同步';
   $('sPanel').textContent=st.width+' × '+st.height;
   $('sVersion').textContent=st.version||'—';
@@ -1114,9 +1146,9 @@ function applySettings(v){
     S.settings.uConnMs=rd32(v,25);
   }
   $('tickNow').textContent='连接态 '+(tickUs/1000).toFixed(3)+' ms/tick'+
-    (rawTick?'':'（默认，未标定）');
-  $('tickIdleNow').textContent='断开态 '+(tickIdle/1000).toFixed(3)+' ms/tick'+
-    (rawIdle?'':'（默认，未标定）');
+    (rawTick?'':'（默认值）');
+  $('tickIdleNow').textContent=(tickIdle/1000).toFixed(3)+' ms/tick'+
+    (rawIdle?'':'（默认值，未标定）');
   /* 复选框以设备为准：断电重启后网页刚连上也能看到真正存着的选项。 */
   $('optInvert').checked=!!(v[5]&UI_BIT.INVERT);
   $('optGrid').checked=!!(v[5]&UI_BIT.GRID);
@@ -1134,7 +1166,15 @@ async function syncTime(unix,ppm,tz,opts){
   /* 原来直接 Number() 就发：输入框填了非数字会得到 NaN，u32le 把 NaN
      写成 0，设备时间直接跳到 1970-01-01，屏幕从此停在 00:00。
      ppm/tz 也一律夹到固件接受的范围（rtc.c 的 ±500、console.c 的 -12..14）。 */
-  let u=(unix!==undefined&&unix!==null)?Number(unix):Math.floor(Date.now()/1000);
+  const byHost=(unix===undefined||unix===null);
+  if(byHost){
+    /* 设备只能写整数秒，「对时那一刻落在秒内什么位置」会原样变成长期
+       偏差。等到刚过整秒再取，把这段压到往返延时量级（几十毫秒）。
+       不这么做的话，0.3 s 的落点偏差 = 每天 0.3 s 的假误差。 */
+    const frac=Date.now()%1000;
+    if(frac>60) await calSleep(1000-frac+20);
+  }
+  let u=byHost?Math.floor(Date.now()/1000):Number(unix);
   if(!Number.isFinite(u)||u<1000000||u>4102444800)
     throw new Error('Unix 秒无效（'+unix+'），不发送');
   u=Math.floor(u);
@@ -1142,8 +1182,10 @@ async function syncTime(unix,ppm,tz,opts){
   p=Math.max(-500,Math.min(500,p));
   let t=Math.round(Number((tz!==undefined)?tz:deviceTz())||0);
   t=Math.max(-12,Math.min(14,t));
+  const tSend=Date.now();
   await sendCmd(CMD.TIME_SET,u,p,t,0,
     '写入时间 unix='+u+' ppm='+p+' tz='+t);
+  const tAck=Date.now();
   const auto=!(opts&&opts.noAutoCal);
   log('INFO','HOST','对时完成 '+new Date(u*1000).toLocaleString('zh-CN')+
       (auto&&acalEnabled()?'，已启动自动走时校正':''));
@@ -1152,6 +1194,14 @@ async function syncTime(unix,ppm,tz,opts){
      对时传 noAutoCal，由 acalApply 自己重建基准，避免递归。 */
   if(auto && acalEnabled()) acalArm();
   else if(auto) acalSetUI('idle');
+  /* 走时校准的基准 = 「往返中点的这一刻，设备时间是 u」。
+     只有按主机时刻对时才建：手动指定 Unix 秒时主机并不在那个时刻，
+     拿它当锚会把速率算错。 */
+  if(byHost && !(opts&&opts.keepBase) && S.status && S.status.uptime){
+    calbSet({addr:devKey(), unix:u, hostMs:Math.round((tSend+tAck)/2),
+             uptimeMs:S.status.uptime, imageid:S.status.imageid});
+    calRefresh(S.status);
+  }
 }
 /* 没被用户显式改过时，一律沿用设备当前值，绝不拿输入框默认值 0 覆盖。 */
 function currentPpm(){
@@ -1167,6 +1217,145 @@ function calcPpm(){
   const drift=Number($('drift').value)||0;
   const ppm=Math.round(-drift*1000000/86400);
   $('ppmCalc').textContent=Math.max(-500,Math.min(500,ppm));
+}
+
+/* ============================================================ 走时校准
+ * 用户只需要做两件事：想起来的时候【仅对时】，过一天再【校准并校时】。
+ * 不用算 ppm，不用守着页面观测，不用理解两态系数。
+ *
+ * 原理：设备自己知道「上次对时到现在走了多久」（uptime 差值 elapsed），
+ * 网页知道「现在真实时刻」（对时那一刻的锚 + 主机推进），两者相减就是
+ * 这段时间攒下的累计误差 err，速率偏差 r = err/elapsed。折算进断开态
+ * 折算系数（台钟 99.9% 的时间在断开态）：
+ *
+ *     tick_new = tick_old * (1 + ppm/1e6) / (1 + r)
+ *
+ * 这一步同时把历史 ppm 吞进系数，随后对时把 ppm 归零 —— 整机只剩
+ * tick 一个自由度，「ppm 和 tick 各调一半、互相覆盖」的问题从根上消失。
+ *
+ * 精度：一天窗口下，误差读数有一整秒量化误差也只是 12 ppm；用真实
+ * 时刻相减（不是人眼读秒）时，锚点误差几十毫秒 → 优于 2 ppm。
+ *
+ * 为什么不用「连续观测」：那个方法要在连接态采样，而日常走时是断开态，
+ * 两者系数差 6%，测得再准也标错了对象；而且必须占着页面 10~30 分钟。
+ */
+const CALB_KEY='hm213.calbase';
+const CAL_MIN_SPAN_S=1800;        /* 短于 30 min 只告警不拦，太新就没意义 */
+const CAL_GOOD_SPAN_S=6*3600;     /* 建议 ≥6 h：折算误差 < 15 ppm */
+const calSleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+function devKey(){
+  return (S.device && (S.device.id || S.device.name)) || 'unknown';
+}
+function calbAll(){
+  try{ return JSON.parse(localStorage.getItem(CALB_KEY)||'{}')||{}; }
+  catch(e){ return {}; }
+}
+/* 按设备 id 分开存：A 机 / B 机各有自己的基准，互相不覆盖。 */
+function calbGet(){ return calbAll()[devKey()]||null; }
+function calbSet(o){
+  const m=calbAll(); m[o.addr]=o;
+  try{ localStorage.setItem(CALB_KEY,JSON.stringify(m)); }
+  catch(e){
+    /* 静默失败最坑：基准存不下来，校准按钮就永远是灰的，用户只会觉得
+       「按钮坏了」。file:// 打开时某些浏览器会拒绝 localStorage。 */
+    log('WARN','CAL','浏览器拒绝保存校准基准（'+e.message+
+        '）：请用 http://localhost 打开本页，不要在 file:// 下使用');
+  }
+}
+
+function fmtSpan(s){
+  if(!(s>0)) return '0 秒';
+  if(s<3600) return Math.round(s/60)+' 分钟';
+  if(s<48*3600) return (s/3600).toFixed(1)+' 小时';
+  return (s/86400).toFixed(1)+' 天';
+}
+
+/* 返回 {ok:true, elapsed, err, ppm} 或 {ok:false, why}。
+ * err > 0 表示设备走快。只用**单点**误差，不做逐点回归，所以补秒
+ * （unix 一次 +1~2 s）和整刷造成的台阶都不会污染它。 */
+function calMeasure(st){
+  const b=calbGet();
+  if(!st) return {ok:false,why:'还没连上设备'};
+  if(!b) return {ok:false,why:'还没建立基准 — 先点一次「仅对时」'};
+  if(b.addr!==devKey()) return {ok:false,why:'基准属于另一台设备'};
+  if(!(st.flags&FLAG.RTC)) return {ok:false,why:'设备重启后还没对时'};
+  if(st.uptime<b.uptimeMs) return {ok:false,why:'设备重启过，基准失效'};
+  if(b.imageid!==undefined && b.imageid!==st.imageid)
+    return {ok:false,why:'中间升级过固件，基准失效'};
+  const elapsed=(st.uptime-b.uptimeMs)/1000;
+  const hostEl=(Date.now()-b.hostMs)/1000;
+  if(Math.abs(hostEl-elapsed)>5)
+    return {ok:false,why:'主机与设备计时不一致（差 '+
+      Math.abs(hostEl-elapsed).toFixed(0)+' s），基准作废'};
+  const devT=st.unix+(st.uptime%1000)/1000;
+  const trueT=b.unix+hostEl;
+  const err=devT-trueT;
+  return {ok:true,elapsed,err,ppm:err/elapsed*1e6};
+}
+
+function calRefresh(st){
+  st=st||S.status;
+  const m=calMeasure(st), b=calbGet();
+  const ppm=(st&&st.ppm)||0;
+  $('calPpmNow').textContent = !st ? '—'
+    : (ppm===0 ? '0（已归零，速率全靠折算系数）'
+               : ppm+'（下次校准会并入系数并归零）');
+  if(!b) $('calBase').textContent='未建立 — 先点一次「仅对时」';
+  else{
+    const el=(st && st.uptime>=b.uptimeMs)?(st.uptime-b.uptimeMs)/1000:null;
+    const when=new Date(b.hostMs).toLocaleString('zh-CN',{hour12:false});
+    $('calBase').textContent=(el===null)
+      ? when+'（设备已重启，需重新对时）'
+      : when+'（已 '+fmtSpan(el)+'）';
+  }
+  if(m.ok){
+    $('calErr').textContent=(m.err>=0?'快 ':'慢 ')+Math.abs(m.err).toFixed(1)+' 秒';
+    const perDay=m.ppm*0.0864;
+    $('calRate').textContent=(m.ppm>=0?'+':'')+m.ppm.toFixed(0)+' ppm ≈ 每天'+
+      (perDay>=0?'快 ':'慢 ')+Math.abs(perDay).toFixed(1)+' 秒';
+    $('calTag').textContent = m.elapsed>=CAL_GOOD_SPAN_S ? '可校准'
+      : (m.elapsed>=CAL_MIN_SPAN_S ? '可粗略校准' : '基准太新');
+  }else{
+    $('calErr').textContent='—';
+    $('calRate').textContent=m.why;
+    $('calTag').textContent=(b && b.addr===devKey()) ? '需重新对时' : '未对时';
+  }
+  const ready=!!st&&S.connected;
+  $('btnCalSync').disabled=!ready;
+  $('btnCalApply').disabled=!(ready&&m.ok);
+}
+
+async function calApply(){
+  const st=S.status;
+  const m=calMeasure(st);
+  if(!m.ok){ log('WARN','CAL','不能校准：'+m.why); calRefresh(st); return; }
+  if(m.elapsed<CAL_MIN_SPAN_S)
+    log('WARN','CAL','基准只有 '+fmtSpan(m.elapsed)+
+        '，折算误差可能超过 ±30 ppm，本次仅作粗调');
+  const p=(st.ppm||0)/1e6, r=m.err/m.elapsed;
+  const oldIdle=(S.settings&&S.settings.tickIdle)||ACAL_IDLE_BASELINE_US;
+  const raw=Math.round(oldIdle*(1+p)/(1+r));
+  if(!(raw>=ACAL_TICK_MIN_US && raw<=ACAL_TICK_MAX_US)){
+    log('ERROR','CAL','推出的系数 '+raw+' µs/tick 超出 '+
+        ACAL_TICK_MIN_US+'..'+ACAL_TICK_MAX_US+'，已拒绝写入（不改设备）');
+    return;
+  }
+  try{
+    log('INFO','CAL','实测'+(m.err>=0?'快 ':'慢 ')+Math.abs(m.err).toFixed(2)+
+        ' 秒 / '+fmtSpan(m.elapsed)+' = '+(m.ppm>=0?'+':'')+m.ppm.toFixed(0)+
+        ' ppm；断开态系数 '+(oldIdle/1000).toFixed(3)+' → '+(raw/1000).toFixed(3)+
+        ' ms/tick，ppm 归零');
+    /* 0x37 契约：只占 arg_u32，其余必须全 0（tz=0，不是默认的 8） */
+    await sendCmd(CMD.TICK_CAL_IDLE,raw,0,0,0,'写入断开态折算系数 '+raw+' µs/tick');
+    await calSleep(180);                       /* 固件回 0xC5，等快照落地 */
+    await syncTime(undefined,0,undefined);     /* ppm 归零 + 拨准 + 重建基准 */
+    log('INFO','CAL','校准完成，基准已重置。之后正常使用即可，半年到一年再补一次。');
+  }catch(e){
+    log('ERROR','CAL','校准失败：'+e.message);
+  }finally{
+    calRefresh();
+  }
 }
 
 /* ============================================================ 自动走时校正
@@ -1918,7 +2107,6 @@ function bind(){
   $('useCalc').onchange=()=>{S.ppmTouched=true;};
   $('drift').addEventListener('input',()=>{S.ppmTouched=true;});
   $('manTz').addEventListener('input',()=>{S.tzTouched=true;});
-  $('manPpm').addEventListener('input',()=>{S.manPpmTouched=true;});
 
   $('btnSyncQuick').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
   $('btnPing').onclick=()=>sendCmd(CMD.PING,0,0,8,0,'Ping').catch(e=>log('ERROR','HOST',e.message));
@@ -1937,14 +2125,17 @@ function bind(){
   /* 对时 */
   $('drift').oninput=calcPpm;
   $('btnSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
+  $('btnCalSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
+  $('btnCalApply').onclick=()=>calApply().catch(e=>log('ERROR','HOST',e.message));
   $('btnManualSync').onclick=()=>{
     const raw=$('manUnix').value.trim();
     const u=raw?Number(raw):Math.floor(Date.now()/1000);
-    const p=Number($('manPpm').value)||0;
     const t=Number($('manTz').value)||8;
-    /* 校验在 syncTime() 里统一做（它会抛错）；这里只把用户输入的原文
+    /* ppm 不在这里改：沿用设备当前值（currentPpm 在用户没编辑过输入框时
+       返回状态帧里的真值），速率统一由「走时校准」管。
+       校验在 syncTime() 里统一做（它会抛错）；这里只把用户输入的原文
        传下去，报错时能看见自己填了什么。 */
-    syncTime(raw?u:undefined,p,t).catch(e=>log('ERROR','HOST',e.message));
+    syncTime(raw?u:undefined,currentPpm(),t).catch(e=>log('ERROR','HOST',e.message));
   };
   $('btnTimeQuery').onclick=()=>sendCmd(CMD.TIME_QUERY,0,0,8,0,'读取设备时间')
     .catch(e=>log('ERROR','HOST',e.message));
@@ -2040,5 +2231,7 @@ function init(){
 }
 init();
 </script>
+
+
 </body>
 </html>
