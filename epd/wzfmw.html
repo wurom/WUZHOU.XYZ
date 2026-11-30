@@ -6,7 +6,7 @@
     <title>电子价签固件 · 墨水屏时钟 / 万年历 / 挪车牌</title>
     <meta name="viewport" content="width=device-width">
     <meta name="keywords" content="电子价签固件,墨水屏时钟,墨水屏万年历,墨水屏固件,墨水屏挪车牌,DA14585,IL3897" />
-    <meta name="description" content="HM2.13 电子墨水屏固件：DA14585 + IL3897 2.13 英寸屏，六个功能页（时钟/万年历/图片/倒计时/挪车联系/设备信息），农历节气节日、蓝牙对时、手机推图、双 bank 差分 OTA，配套 Web 蓝牙工具无需装 App。" />
+    <meta name="description" content="HM2.13 电子墨水屏固件：DA14585 + IL3897 2.13 英寸屏，六个功能页（时钟/万年历/图片/倒计时/挪车联系/设备信息），三项倒计时（高考/生日/纪念日，可公历可农历）、农历节气节日、蓝牙对时、手机推图、双 bank 差分 OTA，配套 Web 蓝牙工具无需装 App。" />
     <link rel="shortcut icon" href="../wufiles/favicon.ico">
     <link href="../wufiles/styles.css" rel="stylesheet">
     <link rel="stylesheet" href="../wufiles/fonts/font-awesome.min.css">
@@ -130,8 +130,8 @@
       <div class="desc">
         一套跑在 DA14585 上的低功耗电子墨水屏固件，驱动 2.13 英寸墨水屏：
         <b>设备信息 / 时钟 / 万年历 / 图片 / 倒计时 / 挪车联系</b>六个功能页，外加一个升级时自动切入的
-        OTA 系统页。农历、天干地支、二十四节气、节日自动计算，蓝牙对时，
-        手机推图，上位机随时改写挪车号码，双 bank 差分 OTA 在线升级。
+        OTA 系统页。农历、天干地支、二十四节气、节日自动计算，高考 / 生日 / 纪念日三项倒计时各自独立设置，
+        蓝牙对时，手机推图，上位机随时改写挪车号码，双 bank 差分 OTA 在线升级。
         配套 <a href="da14585.html">Web Bluetooth 网页工具</a>，手机或电脑开浏览器就能连，
         不需要装 App。
       </div>	
@@ -150,7 +150,7 @@
           <tr>
             <td class="no">1</td>
             <td class="name">时钟（默认首屏）</td>
-            <td>大号 <code>HH:MM</code>（默认 Inter Bold 位图，可切七段数码管）+ 公历日期星期 + 农历干支节气节日 + 右上角电量 + 底部高考条。分钟变化只局部刷新，整点补一次整刷清鬼影。</td>
+            <td>大号 <code>HH:MM</code>（默认 Inter Bold 位图，可切七段数码管）+ 公历日期星期 + 农历干支节气节日 + 右上角电量。底部左右两栏可分别选「高考 / 生日 / 纪念日」中的一项常驻显示。分钟变化只局部刷新，整点补一次整刷清鬼影。</td>
           </tr>
           <tr>
             <td class="no">2</td>
@@ -165,7 +165,7 @@
           <tr>
             <td class="no">4</td>
             <td class="name">倒计时</td>
-            <td>整屏超大天数 + 黑底标签，配生肖、农历与节气，顶行带当前时间。适合高考、纪念日、项目节点。</td>
+            <td>三项独立倒计任选其一放大显示：高考、生日、纪念日，左侧竖排黑底标签随项切换。生日与纪念日可设公历或农历（按当年农历换算，闰月、月末自动夹月末），没设置时显示「未设」。大数字与底部右栏各自独立选显示哪一项，顶行带当前时间。</td>
           </tr>
           <tr>
             <td class="no">5</td>
@@ -186,12 +186,12 @@
         <div class="card">
           <div class="ic">⏰</div>
           <h3>时钟与万年历</h3>
-          <p>公历 + 农历 + 干支 + 二十四节气 + 节日，全部本地计算不联网。外部 32.768 kHz 晶振走时，连接态 / 断开态两套折算系数分别标定，另带 ±500 ppm 微调。</p>
+          <p>公历 + 农历 + 干支 + 二十四节气 + 节日，全部本地计算不联网。外部 32.768 kHz 晶振走时，连接态 / 断开态两套节拍系数分别标定、运行时自动切换，网页里填「相隔几天、一共差几秒」即可逐板校准。</p>
         </div>
         <div class="card">
           <div class="ic">🗓️</div>
-          <h3>倒计时与重要日</h3>
-          <p>高考日期与「重要日」都能由上位机写入，掉电不丢；时钟页底部常驻一条天数提示，倒计时页整屏放大显示。</p>
+          <h3>三项倒计时</h3>
+          <p>高考、生日、纪念日三条互不干扰：生日与纪念日可选公历或农历，天数按当天日期实时换算。时钟页下栏左右、倒计页大数字与下栏右共四个位置，各自选显示哪一项；设置与槽位掉电保存。</p>
         </div>
         <div class="card">
           <div class="ic">📷</div>
@@ -218,7 +218,7 @@
         <div class="card">
           <div class="ic">💾</div>
           <h3>掉电保存</h3>
-          <p>当前页面、重要日、显示选项、挪车号码、走时系数与时区分别落在独立记录扇区，各自带 CRC 校验（走时记录三份冗余），升级回退也不丢校准。</p>
+          <p>当前页面、三项倒计设置与四个显示槽位、显示选项、挪车号码、走时节拍与时区分别落在独立记录扇区，各自带 CRC 校验（走时记录三份冗余），升级回退也不丢校准。</p>
         </div>
         <div class="card">
           <div class="ic">🩺</div>
@@ -234,9 +234,9 @@
           <tr><td class="k">存储</td><td>512 KB SPI flash，双 bank 布局，升级只写非运行 bank</td></tr>
           <tr><td class="k">面板</td><td>HINK-E0213A41-FPC（IL3897）104×212 物理 / 212×104 横屏；兼容 OPM021B1（IL3895 / SSD1673A）122×250，按 flash 里的板级记录自动切换</td></tr>
           <tr><td class="k">刷新策略</td><td>分钟变化局部刷新；切页、跨天、对时、升级结果走双遍整刷；周期性整刷只在时钟页的整点发生</td></tr>
-          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，出厂已按实测节拍标定，日差不做任何调整通常只有几秒；网页工具里填「每天差几秒」即可逐板微调到 ±2 ppm 级。系数与时区掉电保存</td></tr>
+          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，连接态与断开态两套节拍系数出厂按实测标定、运行时自动切换，日差不做任何调整通常只有几秒；网页工具里填「相隔几天、累计差几秒」点一下即可逐板校准，不用自己算 ppm。节拍系数与时区掉电保存</td></tr>
           <tr><td class="k">蓝牙</td><td>一个自定义 GATT 服务，7 条特征分管 升级 / 图像 / 状态 / 对时 / 命令；广播名 <code>WZHM213_XXXX</code>（MAC 后四位），多台同款可区分</td></tr>
-          <tr><td class="k">固件体积</td><td>当前构建 75 180 B（约 74 KB），占 19 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
+          <tr><td class="k">固件体积</td><td>当前构建 78 100 B（约 76 KB），占 20 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
         </tbody>
       </table>
 
@@ -279,13 +279,13 @@
             需要用 SWD / 烧录器整片写入，不走蓝牙。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.1</span>
+            <span class="dl-tag">v1.0.2</span>
             <span class="dl-tag">512 KB · 整片</span>
             <span class="dl-tag">含 bootloader</span>
-            <span class="dl-tag">更新于 2026-11-29</span>
+            <span class="dl-tag">更新于 2026-11-30</span>
           </div>
-          <a class="dl-btn" href="HM2.13_v1.0.1_full.bin" download>⬇ 下载整片镜像</a>
-          <div class="dl-file">HM2.13_v1.0.1_full.bin</div>
+          <a class="dl-btn" href="HM2.13_v1.0.2_full.bin" download>⬇ 下载整片镜像</a>
+          <div class="dl-file">HM2.13_v1.0.2_full.bin</div>
         </div>
         <div class="dl-card">
           <div class="dl-info">
@@ -295,24 +295,48 @@
             </div>
           </div>
           <p class="dl-desc">
-            只含应用层，19 个 4 KB 扇区、约 76 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
+            只含应用层，20 个 4 KB 扇区、约 76 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
             或命令行经蓝牙写入非运行 bank，不动 bootloader 与正在运行的固件；中途断电仍启动旧版本。
             日常升级用这个，不用拆机、不用接线。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.1</span>
-            <span class="dl-tag">76 KB · 19 扇区</span>
+            <span class="dl-tag">v1.0.2</span>
+            <span class="dl-tag">76 KB · 20 扇区</span>
             <span class="dl-tag">蓝牙推送</span>
-            <span class="dl-tag">更新于 2026-11-29</span>
+            <span class="dl-tag">更新于 2026-11-30</span>
           </div>
-          <a class="dl-btn alt" href="HM2.13_v1.0.1_ota.eslota" download>⬇ 下载 OTA 包</a>
-          <div class="dl-file">HM2.13_v1.0.1_ota.eslota</div>
+          <a class="dl-btn alt" href="HM2.13_v1.0.2_ota.eslota" download>⬇ 下载 OTA 包</a>
+          <div class="dl-file">HM2.13_v1.0.2_ota.eslota</div>
         </div>
       </div>
       <div class="note">
         怎么选：设备还是原厂固件、连不上蓝牙、或换过 flash —— 用<b>整片镜像</b>（需烧录器）；
         已经在本项目固件上正常使用的设备 —— 用 <b>OTA 包</b>（需配网页工具或上位机，不能直接烧进芯片）。
       </div>
+
+      <div class="section-title">更新日志</div>
+      <table class="tbl">
+        <thead>
+          <tr><th>版本</th><th>日期</th><th>变更</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name">v1.0.2</td>
+            <td class="k">2026-11-30</td>
+            <td>
+              倒计页由「一条重要日」扩成<b>三项独立倒计</b>：高考、生日、纪念日各自设置，生日与纪念日可选公历或农历；
+              时钟页下栏左右、倒计页大数字与下栏右共四个位置各自选显示项。倒计页不再画节气（时钟页、万年历页的节气保留）。
+              送屏改为按物理行分条写入，常驻内存让出约 2.7 KB；倒计页三字标签黑底补足高度，不再切到字底。
+            </td>
+          </tr>
+          <tr>
+            <td class="name">v1.0.1</td>
+            <td class="k">2026-11-29</td>
+            <td>走时改为连接态 / 断开态两套节拍系数，网页「走时校准」简化为只填相隔天数与累计误差；OTA 扇区表扩到 25 扇区。</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="note">OTA 包与新版本号写在镜像头里，网页工具升级后会回读确认；升级完成后软件 RTC 会被复位，需要重新对一次时。</div>
 
       
 </div>

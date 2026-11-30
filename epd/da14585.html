@@ -343,7 +343,7 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
               <span class="hint">七段数码管：不勾 = Inter Bold 现代数字（默认）；勾上 = LCD 电子表那种七段数码管。只作用于横屏时钟页的大 HH:MM 和倒计时页的超大天数，切换后立即重绘，断电重启仍然保持。</span>
             </div>
             <div class="field">
-              <label>高考日期配置（默认 6 月 7 日起连考 3 天）</label>
+              <label>高考日期（默认 6 月 7 日起连考 3 天）</label>
               <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;margin-top:4px">
                 <input type="number" id="gkMonth" value="6" min="1" max="12" placeholder="月">
                 <input type="number" id="gkDay" value="7" min="1" max="31" placeholder="日">
@@ -353,14 +353,53 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
               <span class="hint">2020 年这类延期年份可运行时改到 7 月，无需重新编译固件。</span>
             </div>
             <div class="field" style="margin-top:14px">
-              <label>重要日配置（每年重复，月填 0 或点清除即取消）</label>
-              <div style="display:grid;grid-template-columns:1fr 1fr auto auto;gap:8px;margin-top:4px">
-                <input type="number" id="impMonth" value="1" min="0" max="12" placeholder="月">
-                <input type="number" id="impDay" value="1" min="1" max="31" placeholder="日">
-                <button class="btn" id="btnImpSet" disabled>应用</button>
-                <button class="btn" id="btnImpClear" disabled>清除</button>
+              <label>生日（每年重复，可选公历或农历）</label>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto auto;gap:8px;margin-top:4px">
+                <input type="number" id="birthMonth" value="0" min="0" max="12" placeholder="月">
+                <input type="number" id="birthDay" value="0" min="0" max="31" placeholder="日">
+                <select id="birthLunar">
+                  <option value="0">公历</option>
+                  <option value="1">农历</option>
+                </select>
+                <button class="btn" id="btnBirthSet" disabled>应用</button>
+                <button class="btn ghost" id="btnBirthClear" disabled>清除</button>
               </div>
-              <span class="hint">生日 / 纪念日等每年重复的日子，时钟页底行右侧显示倒计时。</span>
+              <span class="hint" id="birthHint">未设置（月填 0 或点清除即取消）</span>
+            </div>
+            <div class="field" style="margin-top:14px">
+              <label>纪念日（每年重复，可选公历或农历）</label>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto auto;gap:8px;margin-top:4px">
+                <input type="number" id="annivMonth" value="0" min="0" max="12" placeholder="月">
+                <input type="number" id="annivDay" value="0" min="0" max="31" placeholder="日">
+                <select id="annivLunar">
+                  <option value="0">公历</option>
+                  <option value="1">农历</option>
+                </select>
+                <button class="btn" id="btnAnnivSet" disabled>应用</button>
+                <button class="btn ghost" id="btnAnnivClear" disabled>清除</button>
+              </div>
+              <span class="hint" id="annivHint">未设置（月填 0 或点清除即取消）</span>
+            </div>
+            <div class="field" style="margin-top:18px">
+              <label>显示位置（每处分别选显示哪一项）</label>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:4px">
+                <label>时钟页 左下
+                  <select id="slotClockL"><option value="0">高考</option><option value="1">生日</option><option value="2">纪念日</option></select>
+                </label>
+                <label>时钟页 右下
+                  <select id="slotClockR"><option value="0">高考</option><option value="1">生日</option><option value="2">纪念日</option></select>
+                </label>
+                <label>倒计页 大数字
+                  <select id="slotCdBig"><option value="0">高考</option><option value="1">生日</option><option value="2">纪念日</option></select>
+                </label>
+                <label>倒计页 右下
+                  <select id="slotCdRight"><option value="0">高考</option><option value="1">生日</option><option value="2">纪念日</option></select>
+                </label>
+              </div>
+              <div class="btn-row" style="margin-top:12px">
+                <button class="btn" id="btnSlots" disabled>应用显示位置</button>
+              </div>
+              <span class="hint">时钟页底行左右、倒计页的大数字和右下，各自独立选一项；某项没设置时屏上显示「未设」。节气不再显示。</span>
             </div>
           </div>
         </div>
@@ -698,7 +737,11 @@ const UUID = {
 const CMD = {TIME_SET:0x10,TIME_QUERY:0x11,STATUS:0x12,PAGE:0x20,
              UI_OPTS:0x30,GAOKAO:0x31,PHONE_SET:0x32,PHONE_QUERY:0x33,
              IMPORTANT:0x34,TICK_CAL:0x35,SETTINGS:0x36,TICK_CAL_IDLE:0x37,
+             COUNT_SET:0x38,COUNT_SLOTS:0x39,COUNT_QUERY:0x3A,
              REBOOT:0x40,PING:0x7F};
+/* 倒计项目：下标就是固件 calendar.h 的 ESL_CAL_ITEM_*，也是 0xC6 帧的
+   字段顺序。改顺序必须同步固件与 tools/check_protocols.py。 */
+const COUNT_ITEM = ['高考','生日','纪念日'];
 /* 0x08 是七段数码管字体、0x04 是 12 小时制。两者都在 0xC5 设置帧的第 5
    字节 ui_bits 里（状态帧 flags 只剩 bit7 一位，它回显的正是 12 小时制），
    所以连上设备后要发一条 SETTINGS_QUERY，否则断电重启后复选框会和屏上
@@ -875,7 +918,8 @@ function setConnected(on){
   $('connText').textContent=on?(S.device&&S.device.name?S.device.name:'已连接'):'未连接';
   $('btnConnect').textContent=on?'断开连接':'连接设备';
   const ids=['btnSyncQuick','btnRefresh','btnPing','btnReboot','btnSync','btnManualSync',
-             'btnTimeQuery','btnGaokao','btnImpSet','btnImpClear','btnResumeClock','btnTimeQuery',
+             'btnTimeQuery','btnGaokao','btnBirthSet','btnBirthClear',
+             'btnAnnivSet','btnAnnivClear','btnSlots','btnResumeClock','btnTimeQuery',
              'btnPhoneWrite','btnPhoneRead','btnPhonePage'];
   ids.forEach(id=>{ const e=$(id); if(e) e.disabled=!on||!S.ready.con; });
   $('pageSeg').querySelectorAll('button').forEach(b=>b.disabled=!on||!S.ready.con);
@@ -957,8 +1001,10 @@ async function connect(){
   if(S.ready.con){
     startKeepAlive();
     await sendCmd(CMD.STATUS);
-    /* 补一条设置查询：只为了把「七段字体」这类状态帧带不下的位读回来。 */
+    /* 补两条查询：0xC5 拿字体/走时系数（状态帧带不下），0xC6 拿三组
+     * 倒计日期与四个显示槽位。旧固件不回 0xC6，主机就保持「未设置」。 */
     await sendCmd(CMD.SETTINGS,0,0,8,0,'读取设置快照');
+    await sendCmd(CMD.COUNT_QUERY,0,0,0,0,'读取倒计配置');
     /* 两项兜底默认关闭：连接瞬间连发「对时 + 补写号码」会排两次整刷，
      * 屏幕连闪两下，现场极易被误认成设备重启。即便用户主动勾上，
      * 也串行执行并留出一次整刷的间隔，不与首帧渲染抢 BLE 栈。 */
@@ -1037,6 +1083,7 @@ function onConsoleNotify(ev){
   if(v[0]===0xC1) applyStatus(v);
   else if(v[0]===0xC3) applyPhoneFrame(v);
   else if(v[0]===0xC5) applySettings(v);
+  else if(v[0]===0xC6) applyCount(v);
   else if(v[0]===0xC2){
     const names=['DEBUG','INFO','WARN','ERROR'];
     const lv=names[v[1]&3]||'INFO';
@@ -1147,6 +1194,38 @@ function applySettings(v){
       ' 时制='+((v[5]&UI_BIT.HOUR12)?'12h':'24h')+
       ' tick='+(tickUs/1000).toFixed(3)+' ms'+
       ' load_rc='+v[6]+' 落盘 ok/fail='+v[7]+'/'+v[8]+(v[9]?' 待落盘':''));
+}
+
+/* 0xC6 倒计配置：1..3 高考、4..6 生日、7..9 纪念日、10..13 四个槽位。
+   生日/纪念日的 flags：bit0=有效 bit1=农历。帧比 0xC5 宽是因为 0xC5 已经
+   排到第 28 字节（分状态累计毫秒），装不下两个日期加四个槽位。
+   旧固件不回这条帧，页面就保持「未设置」，不编一个日期出来。 */
+function fmtCount(x){
+  return (x.f&1) ? ((x.f&2)?'农历 ':'公历 ')+x.m+'/'+x.d : '未设置';
+}
+function applyCount(v){
+  const b={m:v[4],d:v[5],f:v[6]}, a={m:v[7],d:v[8],f:v[9]};
+  S.count={gkMonth:v[1],gkDay:v[2],gkDays:v[3],birth:b,anniv:a,
+           slots:[v[10],v[11],v[12],v[13]]};
+  $('gkMonth').value=v[1]||6;
+  $('gkDay').value=v[2]||7;
+  $('gkDays').value=v[3]||3;
+  [['birth',b],['anniv',a]].forEach(([k,x])=>{
+    const on=!!(x.f&1);
+    $(k+'Month').value=on?x.m:0;
+    $(k+'Day').value=on?x.d:0;
+    $(k+'Lunar').value=(x.f&2)?'1':'0';
+    $(k+'Hint').textContent=on
+      ? ((x.f&2)?'农历 ':'公历 ')+x.m+' 月 '+x.d+' 日'
+      : '未设置（月填 0 或点清除即取消）';
+  });
+  $('slotClockL').value=S.count.slots[0];
+  $('slotClockR').value=S.count.slots[1];
+  $('slotCdBig').value=S.count.slots[2];
+  $('slotCdRight').value=S.count.slots[3];
+  log('DEBUG','DEVICE','倒计配置 高考 '+v[1]+'/'+v[2]+' 连考 '+v[3]+' 天；生日 '+
+      fmtCount(b)+'；纪念日 '+fmtCount(a)+'；槽位 '+
+      S.count.slots.map(i=>COUNT_ITEM[i]||('?'+i)).join(' / '));
 }
 
 async function refreshStatus(){ await sendCmd(CMD.STATUS,0,0,8,0,'请求状态快照'); }
@@ -1393,13 +1472,33 @@ async function setGaokao(){
   const a=((m<<16)|(d<<8)|n)>>>0;
   await sendCmd(CMD.GAOKAO,a,0,8,0,'高考日期 '+m+'/'+d+' 连考 '+n+' 天');
 }
-async function setImportant(valid){
-  const m=Number($('impMonth').value),d=Number($('impDay').value);
-  if(valid&&(m<1||m>12||d<1||d>31))
-    throw new Error('重要日月份 1-12、日期 1-31');
-  const a=((m<<16)|(d<<8)|valid)>>>0;
-  await sendCmd(CMD.IMPORTANT,a,0,8,0,
-    valid?('重要日 '+m+'/'+d):'清除重要日');
+/* 生日 / 纪念日（0x38）：arg_u8=item，arg_u32=(m<<16)|(d<<8)|flags，
+   flags bit0=有效 bit1=农历。月填 0 = 清除，与固件契约一致。 */
+async function setCount(item){
+  const pre=(item===1)?'birth':'anniv';
+  const m=Number($(pre+'Month').value), d=Number($(pre+'Day').value);
+  const lunar=($(pre+'Lunar').value==='1');
+  if(!Number.isInteger(m)||!Number.isInteger(d))
+    throw new Error('月和日必须是整数');
+  if(m===0) return clearCount(item);
+  const maxd=lunar?30:31;
+  if(m<1||m>12||d<1||d>maxd)
+    throw new Error((lunar?'农历':'公历')+'：月 1-12、日 1-'+maxd);
+  const a=((m<<16)|(d<<8)|(1|(lunar?2:0)))>>>0;
+  await sendCmd(CMD.COUNT_SET,a,0,0,item,
+    COUNT_ITEM[item]+' '+(lunar?'农历':'公历')+' '+m+'/'+d);
+}
+async function clearCount(item){
+  await sendCmd(CMD.COUNT_SET,0,0,0,item,'清除 '+COUNT_ITEM[item]);
+}
+/* 四个槽位（0x39）：一次写全，中途掉线不会留下半边新旧混排。 */
+async function setSlots(){
+  const l=Number($('slotClockL').value), r=Number($('slotClockR').value);
+  const g=Number($('slotCdBig').value),  w=Number($('slotCdRight').value);
+  const a=(((l&3)<<24)|((r&3)<<16)|((g&3)<<8)|(w&3))>>>0;
+  await sendCmd(CMD.COUNT_SLOTS,a,0,0,0,
+    '显示位置 时钟'+COUNT_ITEM[l]+'/'+COUNT_ITEM[r]+
+    ' 倒计'+COUNT_ITEM[g]+'/'+COUNT_ITEM[w]);
 }
 
 /* ============================================================ 挪车号码
@@ -1887,8 +1986,11 @@ function bind(){
   ['optInvert','optGrid','optHour12','optSegFont'].forEach(id=>$(id).onchange=()=>setUiOpts()
     .catch(e=>log('ERROR','HOST',e.message)));
   $('btnGaokao').onclick=()=>setGaokao().catch(e=>log('ERROR','HOST',e.message));
-  $('btnImpSet').onclick=()=>setImportant(1).catch(e=>log('ERROR','HOST',e.message));
-  $('btnImpClear').onclick=()=>setImportant(0).catch(e=>log('ERROR','HOST',e.message));
+  $('btnBirthSet').onclick=()=>setCount(1).catch(e=>log('ERROR','HOST',e.message));
+  $('btnBirthClear').onclick=()=>clearCount(1).catch(e=>log('ERROR','HOST',e.message));
+  $('btnAnnivSet').onclick=()=>setCount(2).catch(e=>log('ERROR','HOST',e.message));
+  $('btnAnnivClear').onclick=()=>clearCount(2).catch(e=>log('ERROR','HOST',e.message));
+  $('btnSlots').onclick=()=>setSlots().catch(e=>log('ERROR','HOST',e.message));
 
   /* 对时 */
   $('btnSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
