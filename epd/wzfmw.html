@@ -150,7 +150,7 @@
           <tr>
             <td class="no">1</td>
             <td class="name">时钟（默认首屏）</td>
-            <td>大号 <code>HH:MM</code>（默认 Inter Bold 位图，可切七段数码管）+ 公历日期星期 + 农历干支节气节日 + 右上角电量。底部左右两栏可分别选「高考 / 生日 / 纪念日」中的一项常驻显示。分钟变化只局部刷新，整点补一次整刷清鬼影。</td>
+            <td>大号 <code>HH:MM</code>（默认 Inter Bold 位图，可切七段数码管）+ 公历日期星期 + 农历干支节气节日 + 右上角电量。底部左右两栏可分别选「高考 / 生日 / 纪念日」中的一项常驻显示，也可以用「不显示最下栏」把这两栏关掉 —— 关掉后农历+节气挪进底栏黑条，时钟数字放大到接近满宽。分钟变化只局部刷新，整点补一次整刷清鬼影。</td>
           </tr>
           <tr>
             <td class="no">2</td>
@@ -186,7 +186,7 @@
         <div class="card">
           <div class="ic">⏰</div>
           <h3>时钟与万年历</h3>
-          <p>公历 + 农历 + 干支 + 二十四节气 + 节日，全部本地计算不联网。外部 32.768 kHz 晶振走时，连接态 / 断开态两套节拍系数分别标定、运行时自动切换，网页里填「相隔几天、一共差几秒」即可逐板校准。</p>
+          <p>公历 + 农历 + 干支 + 二十四节气 + 节日，全部本地计算不联网。走时直接取板上 32.768 kHz 晶振的硬件计数（跨休眠不停），连接与断开同一个时基，剩下只有这颗晶振的个体差；网页里直接填这颗晶振的 ppm 偏差即可逐板校准。</p>
         </div>
         <div class="card">
           <div class="ic">🗓️</div>
@@ -213,12 +213,12 @@
         <div class="card">
           <div class="ic">🎛️</div>
           <h3>显示选项</h3>
-          <p>反色、月历网格、12 / 24 小时制、七段数码管字体四项开关，写入后掉电保留；网页连上会回读设备真实状态，不会「网页勾着、屏上另一种」。</p>
+          <p>反色、月历网格、12 / 24 小时制、七段数码管字体、时钟页底栏隐藏（隐藏后时间放大到 4/3 档）五项开关，写入后掉电保留；网页连上会回读设备真实状态，不会「网页勾着、屏上另一种」。</p>
         </div>
         <div class="card">
           <div class="ic">💾</div>
           <h3>掉电保存</h3>
-          <p>当前页面、三项倒计设置与四个显示槽位、显示选项、挪车号码、走时节拍与时区分别落在独立记录扇区，各自带 CRC 校验（走时记录三份冗余），升级回退也不丢校准。</p>
+          <p>当前页面、三项倒计设置与四个显示槽位、显示选项、挪车号码、走时校准值与时区分别落在独立记录扇区，各自带 CRC 校验（走时记录三份冗余），升级回退也不丢校准。</p>
         </div>
         <div class="card">
           <div class="ic">🩺</div>
@@ -234,9 +234,9 @@
           <tr><td class="k">存储</td><td>512 KB SPI flash，双 bank 布局，升级只写非运行 bank</td></tr>
           <tr><td class="k">面板</td><td>HINK-E0213A41-FPC（IL3897）104×212 物理 / 212×104 横屏；兼容 OPM021B1（IL3895 / SSD1673A）122×250，按 flash 里的板级记录自动切换</td></tr>
           <tr><td class="k">刷新策略</td><td>分钟变化局部刷新；切页、跨天、对时、升级结果走双遍整刷；周期性整刷只在时钟页的整点发生</td></tr>
-          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，连接态与断开态两套节拍系数出厂按实测标定、运行时自动切换，日差不做任何调整通常只有几秒；网页工具里填「相隔几天、累计差几秒」点一下即可逐板校准，不用自己算 ppm。节拍系数与时区掉电保存</td></tr>
+          <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，时基取自晶振的硬件计数，连接态与断开态同源，不存在「两套节拍」需要切换；日差不做任何调整通常只有几秒，网页工具里直接填 ppm 目标值就能把速率校到这块板的晶振上。校准值与时间一并掉电保存</td></tr>
           <tr><td class="k">蓝牙</td><td>一个自定义 GATT 服务，7 条特征分管 升级 / 图像 / 状态 / 对时 / 命令；广播名 <code>WZHM213_XXXX</code>（MAC 后四位），多台同款可区分</td></tr>
-          <tr><td class="k">固件体积</td><td>当前构建 78 100 B（约 76 KB），占 20 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
+          <tr><td class="k">固件体积</td><td>当前构建 76 196 B（约 74 KB），占 19 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
         </tbody>
       </table>
 
@@ -250,8 +250,8 @@
         <div class="step">
           <div class="n">2</div>
           <h4>对时</h4>
-          <p>点「仅对时」写入当前时间。觉得走得快慢，就在「走时校准」里填「相隔几天、一共差几秒」，
-            点一下即可，设备自己改走时速率再拨准。</p>
+          <p>点「仅对时」写入当前时间。觉得走得快慢，就在「走时校准」里填目标 ppm，
+            点一下即可，设备把速率调好并顺带拨准。</p>
         </div>
         <div class="step">
           <div class="n">3</div>
@@ -279,13 +279,13 @@
             需要用 SWD / 烧录器整片写入，不走蓝牙。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.2</span>
+            <span class="dl-tag">v1.0.3</span>
             <span class="dl-tag">512 KB · 整片</span>
             <span class="dl-tag">含 bootloader</span>
-            <span class="dl-tag">更新于 2026-11-30</span>
+            <span class="dl-tag">更新于 2026-12-02</span>
           </div>
-          <a class="dl-btn" href="HM2.13_v1.0.2_full.bin" download>⬇ 下载整片镜像</a>
-          <div class="dl-file">HM2.13_v1.0.2_full.bin</div>
+          <a class="dl-btn" href="HM2.13_v1.0.3_full.bin" download>⬇ 下载整片镜像</a>
+          <div class="dl-file">HM2.13_v1.0.3_full.bin</div>
         </div>
         <div class="dl-card">
           <div class="dl-info">
@@ -295,18 +295,18 @@
             </div>
           </div>
           <p class="dl-desc">
-            只含应用层，20 个 4 KB 扇区、约 76 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
+            只含应用层，19 个 4 KB 扇区、约 76 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
             或命令行经蓝牙写入非运行 bank，不动 bootloader 与正在运行的固件；中途断电仍启动旧版本。
             日常升级用这个，不用拆机、不用接线。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.2</span>
-            <span class="dl-tag">76 KB · 20 扇区</span>
+            <span class="dl-tag">v1.0.3</span>
+            <span class="dl-tag">76 KB · 19 扇区</span>
             <span class="dl-tag">蓝牙推送</span>
-            <span class="dl-tag">更新于 2026-11-30</span>
+            <span class="dl-tag">更新于 2026-12-02</span>
           </div>
-          <a class="dl-btn alt" href="HM2.13_v1.0.2_ota.eslota" download>⬇ 下载 OTA 包</a>
-          <div class="dl-file">HM2.13_v1.0.2_ota.eslota</div>
+          <a class="dl-btn alt" href="HM2.13_v1.0.3_ota.eslota" download>⬇ 下载 OTA 包</a>
+          <div class="dl-file">HM2.13_v1.0.3_ota.eslota</div>
         </div>
       </div>
       <div class="note">
@@ -321,13 +321,14 @@
         </thead>
         <tbody>
           <tr>
+            <td class="name">v1.0.3</td>
+            <td class="k">2026-12-02</td>
+            <td>新增时钟大字体：时钟页隐藏底栏后时间放大到 4/3 档。走时改取晶振硬件计数，连接态与断开态同一时基，对时不再丢秒内相位；网页校准改为直填 ppm。修正 12 小时制 AM/PM 与倒计页电量显示。</td>
+          </tr>
+          <tr>
             <td class="name">v1.0.2</td>
             <td class="k">2026-11-30</td>
-            <td>
-              倒计页由「一条重要日」扩成<b>三项独立倒计</b>：高考、生日、纪念日各自设置，生日与纪念日可选公历或农历；
-              时钟页下栏左右、倒计页大数字与下栏右共四个位置各自选显示项。倒计页不再画节气（时钟页、万年历页的节气保留）。
-              送屏改为按物理行分条写入，常驻内存让出约 2.7 KB；倒计页三字标签黑底补足高度，不再切到字底。
-            </td>
+            <td>倒计页扩成高考 / 生日 / 纪念日三项独立倒计，可选公历或农历，四个位置各自选显示项；送屏改分条写入，让出约 2.7 KB 内存。</td>
           </tr>
           <tr>
             <td class="name">v1.0.1</td>

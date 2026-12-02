@@ -339,8 +339,10 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
               <label class="chk"><input type="checkbox" id="optGrid" disabled> 显示月历网格</label>
               <label class="chk"><input type="checkbox" id="optHour12" disabled> 12 小时制（大时钟显示 AM/PM）</label>
               <label class="chk"><input type="checkbox" id="optSegFont" disabled> 大数字用七段数码管（时钟页 / 倒计时页）</label>
+              <label class="chk"><input type="checkbox" id="optHideBar" disabled> 时钟页不显示最下栏内容（农历+节气移到底栏，数字放大）</label>
               <span class="hint">12 小时制：时钟页大数字显示「2:26 PM」，倒计时页顶行显示「26/11/22 日 2:26PM」；不勾 = 24 小时制（默认）。只改时间写法，不改日期。</span>
               <span class="hint">七段数码管：不勾 = Inter Bold 现代数字（默认）；勾上 = LCD 电子表那种七段数码管。只作用于横屏时钟页的大 HH:MM 和倒计时页的超大天数，切换后立即重绘，断电重启仍然保持。</span>
+              <span class="hint">不显示最下栏：勾上后时钟页底部那一条（高考/生日/纪念日）不再显示，改成农历+节气画在黑底里，腾出的空间给时钟数字（放大到接近满宽），分钟局刷窗口同步变大。</span>
             </div>
             <div class="field">
               <label>高考日期（默认 6 月 7 日起连考 3 天）</label>
@@ -417,15 +419,15 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
           <h3>走时校准 <span class="tag" id="calTag">未连接</span></h3>
           <p class="sub">
             只有一件事要填：<b>这台钟每天快 / 慢几秒</b>。填完点【校准并校时】，设备改走时速率并顺手拨准。
-            出厂已按实测定值标定（断开态 <b>99.550 ms/tick</b>），剩下的只是这块板晶振的个体差，
-            一年通常也就几十秒到一两分钟；整机只有<b>一个</b>可调量，不用自己算 ppm。
+            整机只有<b>一个</b>可调量：晶振的 <b>ppm 微调</b>。时基直接来自板上 32.768 kHz
+            晶振的硬件计数，所以剩下要补的只是这颗晶振的个体差（通常 ±100 ppm 以内，一年几十秒）；
+            不用你算，填天数与误差秒数即可。
           </p>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:14px">
             <div class="stat">
-              <div class="k">断开态折算系数（日常走时用这个）</div>
-              <div class="v tabnum" id="tickIdleNow" style="font-size:22px">等待读取</div>
-              <div style="font-size:12px;color:var(--muted)" id="tickNow">连接态 等待读取</div>
-              <div style="font-size:12px;color:var(--muted)" id="tickDev">相对出厂 99.550：—</div>
+              <div class="k">设备当前 ppm 补偿</div>
+              <div class="v tabnum" id="ppmNow" style="font-size:22px">等待读取</div>
+              <div style="font-size:12px;color:var(--muted)" id="ppmDev">正 = 把钟拨快，负 = 拨慢</div>
             </div>
             <div class="stat accent">
               <div class="k">按你填的数字</div>
@@ -446,8 +448,8 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
           <div class="notice" id="calNote">
             怎么量：找个自动对时的钟（手机就行），记下此刻差多少秒；过一两天再记一次，
             两次读数的<b>变化量</b>就是这几天攒下的误差。窗口越长越准（对时那一刻的读秒误差
-            会被摊薄），但真正的日常精度取决于固件速率，调一次管很久，半年到一年补一次即可。
-            <b>校准不写固件、不动 bootloader</b>，只改 RTC1 里的一个系数。
+            会被摊薄），但真正的日常精度取决于晶振，调一次管很久，半年到一年补一次即可。
+            <b>校准不写固件、不动 bootloader</b>，只改 RTC1 里的一个 ppm 值。
           </div>
         </div>
 
@@ -484,8 +486,7 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
             不想自己数秒数就用这个：先点上面的【仅对时】把误差清零，正常用 <b>一天以上</b>，
             回来点【按实测误差校准】。网页用设备 uptime 差值算经过多久，误差只取单点，
             补秒和整刷的台阶污染不到它；折算精度在一天窗口下优于 2 ppm。
-          </p>
-          <dl class="kv" style="margin-bottom:14px">
+          </p>          <dl class="kv" style="margin-bottom:14px">
             <dt>测速起点</dt><dd id="calBase">未建立 — 先点一次「仅对时」</dd>
             <dt>实测（这台钟比真实时钟）</dt><dd id="calErr">—</dd>
             <dt>ppm 补偿</dt><dd id="calPpmNow">—</dd>
@@ -493,9 +494,9 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
           <div class="btn-row">
             <button class="btn" id="btnCalAuto" disabled>按实测误差校准</button>
           </div>
-          <div class="notice">连接态与断开态是两个不同的系数：连着的时候协议栈把 100 ms 定时器按
-            30.8 kHz 折算成约 94 ms，断开之后按真实 32.768 kHz 走约 99.55 ms。台钟 99% 的时间
-            是断开待机，所以两个按钮都只调断开态系数；连接态只在连着的那几分钟影响读数。</div>
+          <div class="notice">时基取自板上 32.768 kHz 晶振的硬件计数，<b>连接态与断开态用的是同一个源</b>，
+            不再有两套折算系数；校准只改 ppm，对两态同时生效。旧版固件里的 tick 系数现在只是
+            诊断信息，改了也不影响走时。</div>
         </details>
       </section>
 
@@ -746,7 +747,7 @@ const COUNT_ITEM = ['高考','生日','纪念日'];
    字节 ui_bits 里（状态帧 flags 只剩 bit7 一位，它回显的正是 12 小时制），
    所以连上设备后要发一条 SETTINGS_QUERY，否则断电重启后复选框会和屏上
    不一致。0x04 在上一版是「允许局部刷新波形」，已退役改作 12 小时制。 */
-const UI_BIT = {INVERT:0x01,GRID:0x02,HOUR12:0x04,SEGFONT:0x08};
+const UI_BIT = {INVERT:0x01,GRID:0x02,HOUR12:0x04,SEGFONT:0x08,HIDEBAR:0x10};
 const FLAG = {RTC:0x01,EPD:0x02,OTA:0x04,IMG:0x08,HOLD:0x10,
               INVERT:0x20,GRID:0x40,HOUR12:0x80};
 /* 状态帧第 31 字节的接线自检位，顺序与 app.h 的 ESL_APP_WIRE_* 一致。
@@ -923,7 +924,7 @@ function setConnected(on){
              'btnPhoneWrite','btnPhoneRead','btnPhonePage'];
   ids.forEach(id=>{ const e=$(id); if(e) e.disabled=!on||!S.ready.con; });
   $('pageSeg').querySelectorAll('button').forEach(b=>b.disabled=!on||!S.ready.con);
-  ['optInvert','optGrid','optHour12','optSegFont'].forEach(id=>$(id).disabled=!on||!S.ready.con);
+  ['optInvert','optGrid','optHour12','optSegFont','optHideBar'].forEach(id=>$(id).disabled=!on||!S.ready.con);
   $('btnPushImg').disabled=!on||!S.ready.img||!S.imagePkg;
   $('btnPushOta').disabled=!on||!S.ready.ota||!S.otaPkg;
   $('btnAbortImg').disabled=!on||!S.ready.img;
@@ -1103,7 +1104,8 @@ function applyStatus(v){
   S.status=st;
   /* 时区输入框默认跟随设备：用户没动过就用状态帧里的真值回填，避免网页
    * 对时把 CLI 标定的时区静默改回 +8。用户改过之后就不再覆盖。
-   * ppm 不再有输入框（它和折算系数是同一个自由度，已经并进系数里）。 */
+   * ppm 没有单独输入框：统一由「走时校准」按「每天差几秒」换算后下发，
+   * 免得两处都能改、改完互相覆盖。 */
   if(!S.tzTouched) $('manTz').value=st.tz;
   calRefresh(st);
   $('statusTag').textContent='已同步';
@@ -1137,6 +1139,10 @@ function applyStatus(v){
     ['wire (byte 31)','0x'+st.wire.toString(16).padStart(2,'0')+'  '+
       WIRE_NAMES.map((k,i)=>((st.wire&(1<<i))?k:'-')).join(' ')]
   ];
+  /* tick 系数：旧固件的走时旋钮，现在只剩诊断价值（时基读硬件计数）。 */
+  if(S.settings) rows.push(['tick (诊断)',
+    (S.settings.tickUs/1000).toFixed(3)+' / '+(S.settings.tickIdle/1000).toFixed(3)+
+    ' ms（连接 / 断开，不影响走时）']);
   $('rawStatus').innerHTML=rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+esc(r[1])+'</dd>').join('');
   /* 保活每 15 s 一条 STATUS，一天 5760 帧。以前每帧都记一条 DEBUG，
    * 一天就把 S.logs 的 3000 条上限冲爆，真正要看的 WARN/ERROR 全被挤掉
@@ -1173,25 +1179,20 @@ function applySettings(v){
     S.settings.uIdleMs=rd32(v,21);
     S.settings.uConnMs=rd32(v,25);
   }
-  $('tickNow').textContent='连接态 '+(tickUs/1000).toFixed(3)+' ms/tick'+
-    (rawTick?'':'（默认值）');
-  $('tickIdleNow').textContent=(tickIdle/1000).toFixed(3)+' ms/tick'+
-    (rawIdle?'':'（默认值，未标定）');
-  /* 这台设备相对出厂值的偏差 —— 用户最想看的那个数（每天差几秒）。
-   * 速率 ∝ tick（每 tick 记多少微秒），所以 tick 比出厂大就是走快。 */
-  const devPpm=(tickIdle/ACAL_IDLE_BASELINE_US-1)*1e6;
-  const devDay=devPpm*0.0864;
-  $('tickDev').textContent='相对出厂 '+(ACAL_IDLE_BASELINE_US/1000).toFixed(3)+'：'+
-    (Math.abs(devDay)<0.05 ? '一致' :
-     '每天'+(devDay>0?'快 ':'慢 ')+Math.abs(devDay).toFixed(1)+' 秒');
+  /* 2026-12-02：时基改由 BLE_BASETIMECNT（外部 32.768 kHz 晶振的硬件计数）
+   * 推进之后，tick_us / tick_idle 这两个折算系数**不再参与走时**，只剩诊断
+   * 价值（旧固件靠它们凑节拍，见 port/esl_main_loop.c 顶部）。所以这里不再
+   * 往校准卡片上写，只在状态快照里以「诊断」名义露一行。 */
   /* 复选框以设备为准：断电重启后网页刚连上也能看到真正存着的选项。 */
   $('optInvert').checked=!!(v[5]&UI_BIT.INVERT);
   $('optGrid').checked=!!(v[5]&UI_BIT.GRID);
   $('optHour12').checked=!!(v[5]&UI_BIT.HOUR12);
   $('optSegFont').checked=!!(v[5]&UI_BIT.SEGFONT);
+  $('optHideBar').checked=!!(v[5]&UI_BIT.HIDEBAR);
   log('DEBUG','DEVICE','设置快照 page='+v[1]+' ui_bits=0x'+v[5].toString(16).padStart(2,'0')+
       ' 字体='+((v[5]&UI_BIT.SEGFONT)?'七段':'Inter')+
       ' 时制='+((v[5]&UI_BIT.HOUR12)?'12h':'24h')+
+      ' 底栏='+((v[5]&UI_BIT.HIDEBAR)?'隐藏':'显示')+
       ' tick='+(tickUs/1000).toFixed(3)+' ms'+
       ' load_rc='+v[6]+' 落盘 ok/fail='+v[7]+'/'+v[8]+(v[9]?' 待落盘':''));
 }
@@ -1263,8 +1264,8 @@ async function syncTime(unix,ppm,tz,opts){
     calRefresh(S.status);
   }
 }
-/* ppm 已不再由网页调：它和折算系数是同一个自由度，校准一律并进系数、
- * 顺手把 ppm 归零。这里只在没显式传值时沿用设备当前值。 */
+/* ppm 是唯一的速度旋钮（2026-12-02 起 tick 系数退出时基），由「走时校准」
+ * 算出目标值后经 TIME_SET 下发；这里只在没显式传值时沿用设备当前值。 */
 function currentPpm(){ return (S.status&&S.status.ppm)||0; }
 function deviceTz(){
   if(S.status && !S.tzTouched) return S.status.tz;
@@ -1272,18 +1273,20 @@ function deviceTz(){
 }
 
 /* ============================================================ 走时校准
- * 只有**一个**旋钮：断开态折算系数（µs/tick），ppm 恒为 0。
+ * 只有**一个**旋钮：ppm（晶振微调，rtc.c 的 advance 每秒累加一次）。
+ *
+ * 2026-12-02 之前这里调的是 tick 系数（µs/tick）：旧固件用「名义 100 ms ×
+ * 系数」凑节拍。现在 uptime 直接来自 BLE_BASETIMECNT（外部 32.768 kHz 晶振
+ * 的硬件计数，跨 extended sleep 不停），系数退出走时，只剩 ppm 一个量。
  *
  * 两条路都通向它：
- *   用户填「N 天一共差 X 秒」 → tick_new = tick_old × 86400/(86400 + X/N)
+ *   用户填「N 天一共差 X 秒」 → ppm_new = ppm_cur − (X/N) × 1e6/86400
  *   网页实测「走了 elapsed、误差 err」
- *                            → tick_new = tick_old × (1+ppm/1e6)/(1 + err/elapsed)
- * 方向都是**除法**：设备走快（X>0）就要把每 tick 折算的微秒数缩小。
+ *                            → ppm_new = ppm_cur − err/elapsed × 1e6
+ * 方向是**减法**：设备走快（X>0）就要把 ppm 往负里调。
  * 写反一次，下一轮误差翻倍，很容易被当成「设备坏了」。
  *
- * 为什么必须顺手把 ppm 归零：ppm（每秒攒分数、满 1e6 补一秒）与 tick
- * 是同一个自由度的两个旋钮，同时非零就互相覆盖 —— 用户报「在网页调了
- * 好像不起作用」就是这么来的。写系数 + TIME_SET(ppm=0) 一次做完。
+ * 下发走 TIME_SET(0x10) 的第二个字段，顺手把时刻拨准，一次写完。
  */
 const CALB_KEY='hm213.calbase';
 const CAL_MIN_SPAN_S=1800;        /* 短于 30 min 只告警不拦，太新就没意义 */
@@ -1291,13 +1294,12 @@ const CAL_GOOD_SPAN_S=6*3600;     /* 建议 ≥6 h：折算误差 < 15 ppm */
 const calSleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 /* 出厂默认值 —— 只在设备 0xC5 帧回 0（老固件 / 记录扇区被擦）时兜底。
- * 设备回过值就一律用设备的值，网页绝不覆盖。
- * 断开态 99.550 是 2026-11-29 的实测定值：理论节拍 100.000 会让新板偏慢
- * 452 ppm（每天 39 s），99.550 把出厂残差压回晶振个体差量级（每天 ±2 s）。 */
+ * 2026-12-02 起 tick 系数已退出时基（走时改读 BLE_BASETIMECNT 硬件计数），
+ * 这两个数只剩诊断用途，网页不再拿它们算校准。 */
 const ACAL_BASELINE_US = 93990;
 const ACAL_IDLE_BASELINE_US = 99550;
-const ACAL_TICK_MIN_US = 50000;   /* 与固件 console.c 的 TICK_US_MIN/MAX 一致 */
-const ACAL_TICK_MAX_US = 200000;
+/* ppm 是唯一的速度旋钮；范围与固件一致（rtc.c 夹到 ±500，console.c 再夹一次）。 */
+const ACAL_PPM_MAX = 500;
 
 /* 输入框 → 每秒差多少（秒/天，快为正）。天数填 0 或负数直接拦。 */
 function calPerDay(){
@@ -1307,18 +1309,23 @@ function calPerDay(){
   if(!Number.isFinite(err)) throw new Error('误差秒数要填数字');
   return err/days;
 }
-/* 纯预览：按输入框算 ppm 与目标系数，不碰设备 */
+/* per 是「当前总速率」偏差（秒/天，快为正）；设备当前已经带着 cur 的 ppm，
+ * 所以目标 ppm = cur − per 折算成的 ppm。方向是减法：填「每天快 5 秒」
+ * 就要把 ppm 往负里调 58，写反了下一轮误差翻倍。 */
+function calTargetPpm(per){
+  return Math.round(currentPpm() - per*1e6/86400);
+}
+/* 纯预览：按输入框算目标 ppm，不碰设备 */
 function calPreview(){
   let per=0;
   try{ per=calPerDay(); }catch(e){ per=0; }
-  const oldIdle=(S.settings&&S.settings.tickIdle)||ACAL_IDLE_BASELINE_US;
-  const ppm=per*1e6/86400;
-  const raw=Math.round(oldIdle*86400/(86400+per));
+  const cur=currentPpm();
+  const tgt=calTargetPpm(per);
   $('calRate').textContent = (per===0) ? '0 秒/天'
     : (per>0?'每天快 ':'每天慢 ')+Math.abs(per).toFixed(1)+' 秒';
   $('calPrev').textContent = (per===0)
-    ? '系数不变，仍是 '+(oldIdle/1000).toFixed(3)+' ms/tick'
-    : (ppm>0?'+':'')+ppm.toFixed(0)+' ppm → '+(raw/1000).toFixed(3)+' ms/tick';
+    ? 'ppm 不变，仍是 '+cur
+    : 'ppm '+cur+' → '+(tgt>0?'+':'')+tgt;
 }
 
 function devKey(){
@@ -1375,9 +1382,15 @@ function calRefresh(st){
   st=st||S.status;
   const m=calMeasure(st), b=calbGet();
   const ppm=(st&&st.ppm)||0;
+  /* ppm>0 = 把钟拨快（advance 里每秒累加，满 1e6 µs 进 1 秒）。 */
+  $('ppmNow').textContent = !st ? '等待读取' : ((ppm>0?'+':'')+ppm);
+  $('ppmDev').textContent = !st ? '正 = 把钟拨快，负 = 拨慢'
+    : (ppm===0 ? '还没做晶振微调'
+               : '折合每天'+(ppm>0?'快 ':'慢 ')+Math.abs(ppm*0.0864).toFixed(2)+' 秒');
   $('calPpmNow').textContent = !st ? '—'
-    : (ppm===0 ? '0（已归零，速率全靠折算系数）'
-               : ppm+'（下次校准会并入系数并归零）');
+    : (ppm===0 ? '0（还没做晶振微调）'
+               : ((ppm>0?'+':'')+ppm+' ppm，折合每天'+
+                  (ppm>0?'快 ':'慢 ')+Math.abs(ppm*0.0864).toFixed(2)+' 秒'));
   if(!b) $('calBase').textContent='未建立 — 先点一次「仅对时」';
   else{
     const el=(st && st.uptime>=b.uptimeMs)?(st.uptime-b.uptimeMs)/1000:null;
@@ -1410,25 +1423,19 @@ async function calApply(){
   const per=calPerDay();                        /* 秒/天，快为正 */
   if(Math.abs(per)<0.1)
     log('WARN','CAL','每天误差填的是 '+per.toFixed(2)+' 秒，几乎等于不改，仍按此换算');
-  const oldIdle=(S.settings&&S.settings.tickIdle)||ACAL_IDLE_BASELINE_US;
-  /* 设备每天多走 per 秒 → 每 tick 折算的微秒数按 86400/(86400+per) 缩 */
-  const raw=Math.round(oldIdle*86400/(86400+per));
-  if(!(raw>=ACAL_TICK_MIN_US && raw<=ACAL_TICK_MAX_US))
-    throw new Error('推出的系数 '+raw+' µs/tick 超出 '+
-      ACAL_TICK_MIN_US+'..'+ACAL_TICK_MAX_US+'，已拒绝写入（不改设备）');
-  const ppm=per*1e6/86400;
-  log('INFO','CAL','按每天'+(per>=0?'快 ':'慢 ')+Math.abs(per).toFixed(2)+' 秒（'+
-      (ppm>=0?'+':'')+ppm.toFixed(0)+' ppm）折算：断开态系数 '+
-      (oldIdle/1000).toFixed(3)+' → '+(raw/1000).toFixed(3)+' ms/tick');
-  /* 0x37 契约：只占 arg_u32，其余必须全 0（tz=0，不是默认的 8） */
-  await sendCmd(CMD.TICK_CAL_IDLE,raw,0,0,0,'写入断开态折算系数 '+raw+' µs/tick');
-  await calSleep(180);                        /* 固件回 0xC5，等快照落地 */
-  await syncTime(undefined,0,undefined);      /* ppm 归零 + 拨准 + 重建基准 */
-  log('INFO','CAL','校准完成并已对时，ppm 归零。之后正常用，半年到一年补一次即可。');
+  const cur=currentPpm();
+  const tgt=calTargetPpm(per);
+  if(!(tgt>=-ACAL_PPM_MAX && tgt<=ACAL_PPM_MAX))
+    throw new Error('推出的 ppm '+tgt+' 超出 ±'+ACAL_PPM_MAX+'，已拒绝写入（不改设备）');
+  log('INFO','CAL','按每天'+(per>=0?'快 ':'慢 ')+Math.abs(per).toFixed(2)+' 秒折算：'+
+      'ppm '+cur+' → '+(tgt>0?'+':'')+tgt+'，同时拨准');
+  /* 0x10 的第二个字段就是 ppm —— 一次写完速率与时刻，不用再动 tick 系数 */
+  await syncTime(undefined,tgt,undefined);
+  log('INFO','CAL','校准完成并已对时，ppm='+(tgt>0?'+':'')+tgt+'。之后正常用，半年到一年补一次即可。');
   calRefresh();
 }
 
-/* 方式二：用 uptime 差值把实测误差折算进系数（结果与方式一同样的落点）。 */
+/* 方式二：用 uptime 差值把实测误差折算成 ppm（结果与方式一同样的落点）。 */
 async function calAutoApply(){
   const st=S.status;
   const m=calMeasure(st);
@@ -1436,19 +1443,16 @@ async function calAutoApply(){
   if(m.elapsed<CAL_MIN_SPAN_S)
     log('WARN','CAL','基准只有 '+fmtSpan(m.elapsed)+
         '，折算误差可能超过 ±30 ppm，本次仅作粗调');
-  const p=(st.ppm||0)/1e6, r=m.err/m.elapsed;
-  const oldIdle=(S.settings&&S.settings.tickIdle)||ACAL_IDLE_BASELINE_US;
-  const raw=Math.round(oldIdle*(1+p)/(1+r));
-  if(!(raw>=ACAL_TICK_MIN_US && raw<=ACAL_TICK_MAX_US))
-    throw new Error('推出的系数 '+raw+' µs/tick 超出 '+
-      ACAL_TICK_MIN_US+'..'+ACAL_TICK_MAX_US+'，已拒绝写入（不改设备）');
+  /* m.ppm 是「这台钟当前总速率偏差」，已经含了设备上现存的 ppm 补偿，
+   * 所以目标值 = 现值 − 实测，不能直接写 m.ppm。 */
+  const cur=currentPpm();
+  const tgt=Math.round(cur - m.ppm);
+  if(!(tgt>=-ACAL_PPM_MAX && tgt<=ACAL_PPM_MAX))
+    throw new Error('推出的 ppm '+tgt+' 超出 ±'+ACAL_PPM_MAX+'，已拒绝写入（不改设备）');
   log('INFO','CAL','实测'+(m.err>=0?'快 ':'慢 ')+Math.abs(m.err).toFixed(2)+
       ' 秒 / '+fmtSpan(m.elapsed)+' = '+(m.ppm>=0?'+':'')+m.ppm.toFixed(0)+
-      ' ppm；断开态系数 '+(oldIdle/1000).toFixed(3)+' → '+(raw/1000).toFixed(3)+
-      ' ms/tick，ppm 归零');
-  await sendCmd(CMD.TICK_CAL_IDLE,raw,0,0,0,'写入断开态折算系数 '+raw+' µs/tick');
-  await calSleep(180);
-  await syncTime(undefined,0,undefined);
+      ' ppm；ppm '+cur+' → '+(tgt>0?'+':'')+tgt+'，同时拨准');
+  await syncTime(undefined,tgt,undefined);
   log('INFO','CAL','校准完成，基准已重置。之后正常使用即可。');
   calRefresh();
 }
@@ -1465,6 +1469,7 @@ async function setUiOpts(){
   if($('optGrid').checked) bits|=UI_BIT.GRID;
   if($('optHour12').checked) bits|=UI_BIT.HOUR12;
   if($('optSegFont').checked) bits|=UI_BIT.SEGFONT;
+  if($('optHideBar').checked) bits|=UI_BIT.HIDEBAR;
   await sendCmd(CMD.UI_OPTS,0,0,8,bits,'显示选项 0x'+bits.toString(16));
 }
 async function setGaokao(){
@@ -1983,7 +1988,7 @@ function bind(){
   };
   $$('#pageSeg button').forEach(b=>b.onclick=()=>setPage(Number(b.dataset.p))
     .catch(e=>log('ERROR','HOST',e.message)));
-  ['optInvert','optGrid','optHour12','optSegFont'].forEach(id=>$(id).onchange=()=>setUiOpts()
+  ['optInvert','optGrid','optHour12','optSegFont','optHideBar'].forEach(id=>$(id).onchange=()=>setUiOpts()
     .catch(e=>log('ERROR','HOST',e.message)));
   $('btnGaokao').onclick=()=>setGaokao().catch(e=>log('ERROR','HOST',e.message));
   $('btnBirthSet').onclick=()=>setCount(1).catch(e=>log('ERROR','HOST',e.message));
