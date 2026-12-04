@@ -421,7 +421,8 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
             只有一件事要填：<b>这台钟每天快 / 慢几秒</b>。填完点【校准并校时】，设备改走时速率并顺手拨准。
             整机只有<b>一个</b>可调量：晶振的 <b>ppm 微调</b>。时基直接来自板上 32.768 kHz
             晶振的硬件计数，所以剩下要补的只是这颗晶振的个体差（通常 ±100 ppm 以内，一年几十秒）；
-            不用你算，填天数与误差秒数即可。
+            不用你算，填天数与误差秒数即可。想彻底去掉补偿（速率回到晶振原速），
+            点【ppm 清零】，或在「直接填 ppm」里填 0。
           </p>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:14px">
             <div class="stat">
@@ -440,9 +441,13 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
               <input type="number" id="calDays" value="1" step="0.5" min="0.1"></div>
             <div class="field"><label>这几天一共快 / 慢多少秒（快填正、慢填负）</label>
               <input type="number" id="calErrSec" value="0" step="0.5"></div>
+            <div class="field"><label>或直接填 ppm（填 0 = 清零；留空则用上面的换算）</label>
+              <input type="number" id="calPpmDirect" step="1" min="-500" max="500"
+                     placeholder="留空 = 按天数与秒数换算"></div>
           </div>
           <div class="btn-row">
             <button class="btn primary" id="btnCalApply" disabled>校准并校时</button>
+            <button class="btn" id="btnPpmZero" disabled>ppm 清零</button>
             <button class="btn" id="btnCalSync" disabled>仅对时</button>
           </div>
           <div class="notice" id="calNote">
@@ -1315,17 +1320,35 @@ function calPerDay(){
 function calTargetPpm(per){
   return Math.round(currentPpm() - per*1e6/86400);
 }
+/* 直接填的 ppm 优先于「天数 × 秒数」换算：留空返回 null。
+   存在的理由：换算法只能在原值上加减，设备里已经存着 -500 这种极端值、
+   或者想彻底清零时，没有一条不靠「编个误差」就能走的路
+   （2026-12-04 A 机就卡在这儿，用户反馈「这个没法清除」）。 */
+function calDirectPpm(){
+  const el=$('calPpmDirect');
+  if(!el) return null;
+  const raw=String((el.value===undefined?'':el.value)).trim();
+  if(raw==='') return null;
+  const v=Number(raw);
+  if(!Number.isFinite(v)) throw new Error('ppm 要填数字，0 表示清零');
+  if(Math.abs(v)>ACAL_PPM_MAX)
+    throw new Error('ppm 超出 ±'+ACAL_PPM_MAX+'，不发送');
+  return Math.round(v);
+}
 /* 纯预览：按输入框算目标 ppm，不碰设备 */
 function calPreview(){
-  let per=0;
+  let per=0, direct=null;
   try{ per=calPerDay(); }catch(e){ per=0; }
+  try{ direct=calDirectPpm(); }catch(e){ direct=null; }
   const cur=currentPpm();
-  const tgt=calTargetPpm(per);
+  const tgt=(direct!==null)?direct:calTargetPpm(per);
   $('calRate').textContent = (per===0) ? '0 秒/天'
     : (per>0?'每天快 ':'每天慢 ')+Math.abs(per).toFixed(1)+' 秒';
-  $('calPrev').textContent = (per===0)
-    ? 'ppm 不变，仍是 '+cur
-    : 'ppm '+cur+' → '+(tgt>0?'+':'')+tgt;
+  $('calPrev').textContent = (direct!==null)
+    ? 'ppm '+cur+' → '+(direct>0?'+':'')+direct+(direct===0?'（清零）':'（直接填）')
+    : (per===0)
+      ? 'ppm 不变，仍是 '+cur
+      : 'ppm '+cur+' → '+(tgt>0?'+':'')+tgt;
 }
 
 function devKey(){
@@ -1413,24 +1436,36 @@ function calRefresh(st){
   const ready=!!st&&S.connected;
   $('btnCalSync').disabled=!ready;
   $('btnCalApply').disabled=!ready;
+  $('btnPpmZero').disabled=!ready;
   $('btnCalAuto').disabled=!(ready&&m.ok);
   calPreview();
 }
 
-/* 方式一：用户自己填「N 天差 X 秒」。不需要基准、不需要等，点一次就生效。 */
+/* 方式一：用户自己填「N 天差 X 秒」，或直接填一个 ppm（0 = 清零）。
+   直接填优先；两种都不需要基准、不需要等，点一次就生效。 */
 async function calApply(){
   if(!S.connected) throw new Error('设备没连上');
-  const per=calPerDay();                        /* 秒/天，快为正 */
-  if(Math.abs(per)<0.1)
-    log('WARN','CAL','每天误差填的是 '+per.toFixed(2)+' 秒，几乎等于不改，仍按此换算');
-  const cur=currentPpm();
-  const tgt=calTargetPpm(per);
+  const direct=calDirectPpm();
+  let tgt, tip;
+  if(direct!==null){
+    tgt=direct;
+    tip=(direct===0) ? '清零 ppm（速率回到晶振原速，不做补偿）'
+                     : '直接写入 ppm';
+  }else{
+    const per=calPerDay();                      /* 秒/天，快为正 */
+    if(Math.abs(per)<0.1)
+      log('WARN','CAL','每天误差填的是 '+per.toFixed(2)+' 秒，几乎等于不改，仍按此换算');
+    tgt=calTargetPpm(per);
+    tip='按每天'+(per>=0?'快 ':'慢 ')+Math.abs(per).toFixed(2)+' 秒折算';
+  }
   if(!(tgt>=-ACAL_PPM_MAX && tgt<=ACAL_PPM_MAX))
     throw new Error('推出的 ppm '+tgt+' 超出 ±'+ACAL_PPM_MAX+'，已拒绝写入（不改设备）');
-  log('INFO','CAL','按每天'+(per>=0?'快 ':'慢 ')+Math.abs(per).toFixed(2)+' 秒折算：'+
-      'ppm '+cur+' → '+(tgt>0?'+':'')+tgt+'，同时拨准');
+  log('INFO','CAL',tip+'：ppm '+currentPpm()+' → '+(tgt>0?'+':'')+tgt+'，同时拨准');
   /* 0x10 的第二个字段就是 ppm —— 一次写完速率与时刻，不用再动 tick 系数 */
   await syncTime(undefined,tgt,undefined);
+  /* 直接填是一次性的：留在框里会让下一次「校准并校时」又拿着旧值覆盖掉
+     刚算出来的结果（框里有值就优先），所以写完就清空。 */
+  if(direct!==null && $('calPpmDirect')) $('calPpmDirect').value='';
   log('INFO','CAL','校准完成并已对时，ppm='+(tgt>0?'+':'')+tgt+'。之后正常用，半年到一年补一次即可。');
   calRefresh();
 }
@@ -2001,6 +2036,13 @@ function bind(){
   $('btnSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
   $('btnCalSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));
   $('btnCalApply').onclick=()=>calApply().catch(e=>log('ERROR','HOST',e.message));
+  /* 清零是独立按钮：填个 0 再点同一个按钮容易被当成「没改」，
+     而且它正是「设备里存着 -500、换算法减不回去」时的唯一出口。 */
+  $('btnPpmZero').onclick=()=>{
+    $('calPpmDirect').value='0';
+    calPreview();
+    calApply().catch(e=>log('ERROR','HOST',e.message));
+  };
   $('btnManualSync').onclick=()=>{
     const raw=$('manUnix').value.trim();
     const u=raw?Number(raw):Math.floor(Date.now()/1000);
