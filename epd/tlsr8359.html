@@ -1,0 +1,5327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta http-equiv="content-type" content="text/html; charset=utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>TLSR8359 三色屏控制台（传图 / 对时 / 界面 / OTA / 串口烧录）</title>
+<script>
+// Shared per-browser preferences for the two Web Bluetooth tools.
+(function (global) {
+	'use strict';
+
+	var NS = 'blz420.';
+
+	function get(key, fallback) {
+		try {
+			var v = localStorage.getItem(NS + key);
+			return v === null ? fallback : v;
+		} catch (e) {
+			return fallback;
+		}
+	}
+
+	function set(key, value) {
+		try {
+			localStorage.setItem(NS + key, String(value));
+		} catch (e) { /* private mode / file:// with storage disabled */ }
+	}
+
+	function bind() {
+		var els = document.querySelectorAll('[data-remember]');
+		for (var i = 0; i < els.length; i++) {
+			(function (el) {
+				var key = el.getAttribute('data-remember');
+				var saved = get(key, null);
+				if (saved !== null) {
+					if (el.type === 'checkbox') el.checked = (saved === '1');
+					else el.value = saved;
+				}
+				el.addEventListener('change', function () {
+					set(key, el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value);
+				});
+			})(els[i]);
+		}
+	}
+
+	async function pickDevice(options) {
+		var id = get('deviceId', '');
+		if (id && navigator.bluetooth && navigator.bluetooth.getDevices) {
+			try {
+				var known = await navigator.bluetooth.getDevices();
+				for (var i = 0; i < known.length; i++) {
+					if (known[i].id === id) {
+						set('deviceName', known[i].name || get('deviceName', ''));
+						return known[i];
+					}
+				}
+			} catch (e) { /* getDevices not permitted: fall through to picker */ }
+		}
+		var dev = await navigator.bluetooth.requestDevice(options);
+		if (dev) {
+			set('deviceId', dev.id);
+			set('deviceName', dev.name || '');
+		}
+		return dev;
+	}
+
+	global.BLZ = { get: get, set: set, bind: bind, pickDevice: pickDevice };
+
+	if (document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', bind);
+	else
+		bind();
+})(window);
+	</script>
+<script>
+
+(function (root) {
+	'use strict';
+
+	var FLASH_LIMIT = 0x40000;   // 0x00000..0x3FFFF 是运行镜像；0x40000 起是 OTA 暂存区
+	var SECTOR = 0x1000;         // 4 KB，0x20 sector erase
+	var BLOCK = 256;             // SPI flash FIFO 深度
+
+	// CRC-32 / poly 0xEDB88320，与固件、zlib、tlsr8359.html 的 OTA 校验一致
+	var CRC_NIB = [
+		0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC,
+		0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+		0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+		0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C
+	];
+
+	function crc32(u8) {
+		var crc = 0xFFFFFFFF;
+		for (var i = 0; i < u8.length; i++) {
+			crc ^= u8[i];
+			crc = (crc >>> 4) ^ CRC_NIB[crc & 0x0F];
+			crc = (crc >>> 4) ^ CRC_NIB[crc & 0x0F];
+		}
+		return (crc ^ 0xFFFFFFFF) >>> 0;
+	}
+
+	function hex(n, len) {
+		var s = (n >>> 0).toString(16).toUpperCase();
+		while (s.length < len) s = '0' + s;
+		return s;
+	}
+
+	function u8(arr) { return new Uint8Array(arr); }
+	function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+	/* 把一个 SWS 写帧编码成 UART 字节流。
+	 * 帧头 5 B：0x5A + addr(3 B, 大端) + 0x00；随后是数据；最后是 9 个 1 + 1 个 stop。
+	 * 每个 bit 编码成一个 UART 字节，首位 0x80=1 / 0xFE=0，末位固定 0xFE。
+	 * 与 tools/legacy/sws_flash.py:sws_wr_addr() 逐字节相同。 */
+	function encode(addr, data) {
+		var d = new Uint8Array(10);
+		var hdr = u8([0x5A, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF, 0x00]);
+		var pkt = new Uint8Array((data.length + 6) * 10);
+		d[0] = 0x80;
+		d[9] = 0xFE;
+
+		function put(el, at) {
+			var m = 0x80, idx = 1;
+			do {
+				d[idx++] = (el & m) ? 0x80 : 0xFE;
+				m >>= 1;
+			} while (m !== 0);
+			pkt.set(d, at * 10);
+			d[0] = 0xFE;               // 后续字节的 start bit 为 0
+		}
+
+		for (var i = 0; i < hdr.length; i++) put(hdr[i], i);
+		for (var j = 0; j < data.length; j++) put(data[j], j + 5);
+		d.fill(0x80, 0, 9);            // 帧尾 9 个 1 + stop(0xFE)
+		pkt.set(d, (data.length + 5) * 10);
+		return pkt;
+	}
+
+	function checkImage(img) {
+		if (!img || img.length < 1024)
+			return '文件太小，不像固件（至少需要 1 KB）';
+		if (img.length > FLASH_LIMIT)
+			return '固件 ' + img.length + ' 字节，超过运行镜像可用区 0x00000..0x3FFFF（' +
+				FLASH_LIMIT + ' 字节）；再往上会覆盖 0x40000 的 OTA 暂存区';
+		if (!(img[8] === 0x4B && img[9] === 0x4E && img[10] === 0x4C && img[11] === 0x54))
+			return '0x08 处没有 TLNK 启动头，这不是 Telink 固件 .bin';
+		return null;
+	}
+
+	/* ui 回调（全部可选）：
+	 *   log(msg, level)              level: '' | 'ok' | 'warn' | 'err'
+	 *   progress(pct, text, kind)    kind: 'idle' | 'run' | 'done' | 'err'
+	 *   state({opened,busy,hasImage})
+	 *   image({ok,err,name,size,crc})
+	 *   getBaud() / getActivation()  返回数字
+	 */
+	function SWSFlasher(ui) {
+		this.ui = ui || {};
+		this.port = null;
+		this.writer = null;
+		this.opened = false;
+		this.busy = false;
+		this.abortFlag = false;
+		this.image = null;
+		this.imageName = '';
+		this.imageCrc = 0;
+	}
+
+	SWSFlasher.FLASH_LIMIT = FLASH_LIMIT;
+	SWSFlasher.SECTOR = SECTOR;
+	SWSFlasher.BLOCK = BLOCK;
+	SWSFlasher.encode = encode;
+	SWSFlasher.crc32 = crc32;
+	SWSFlasher.checkImage = checkImage;
+
+	SWSFlasher.prototype.log = function (msg, level) {
+		if (this.ui.log) this.ui.log(msg, level || '');
+		else if (typeof console !== 'undefined') console.log('[SWS] ' + msg);
+	};
+	SWSFlasher.prototype.progress = function (pct, text, kind) {
+		if (this.ui.progress) this.ui.progress(pct, text, kind || 'run');
+	};
+	SWSFlasher.prototype.emitState = function () {
+		if (this.ui.state) this.ui.state({
+			opened: this.opened, busy: this.busy, hasImage: !!this.image
+		});
+	};
+	SWSFlasher.prototype.baud = function () {
+		var v = this.ui.getBaud ? Number(this.ui.getBaud()) : 460800;
+		return (v > 0 && isFinite(v)) ? v : 460800;
+	};
+	SWSFlasher.prototype.activation = function () {
+		var v = this.ui.getActivation ? Number(this.ui.getActivation()) : 3000;
+		return (v >= 0 && isFinite(v)) ? v : 3000;
+	};
+
+	SWSFlasher.prototype.setImage = function (arr, name) {
+		var img = (arr instanceof Uint8Array) ? arr : new Uint8Array(arr);
+		var err = checkImage(img);
+		if (err) {
+			this.image = null; this.imageName = ''; this.imageCrc = 0;
+			this.log('固件不可用：' + name + ' — ' + err, 'err');
+		} else {
+			this.image = img;
+			this.imageName = name || 'firmware.bin';
+			this.imageCrc = crc32(img);
+			this.log('已载入固件 ' + this.imageName + '：' + img.length +
+				' 字节 · CRC32 0x' + hex(this.imageCrc, 8), 'ok');
+		}
+		var info = {
+			ok: !err, err: err, name: name || '', size: img.length,
+			crc: err ? 0 : this.imageCrc,
+			sectors: err ? 0 : Math.ceil(img.length / SECTOR)
+		};
+		if (this.ui.image) this.ui.image(info);
+		this.emitState();
+		return info;
+	};
+
+	SWSFlasher.prototype.open = async function () {
+		if (this.opened) return true;
+		var nav = (typeof navigator !== 'undefined') ? navigator : null;
+		if (!nav || !('serial' in nav)) {
+			this.log('当前浏览器不支持 Web Serial。请用电脑版 Chrome / Edge（或开启实验特性），' +
+				'并确认页面在 https / localhost / 本地文件下打开。', 'err');
+			return false;
+		}
+		try {
+			var port = await nav.serial.requestPort();
+			var b = this.baud();
+			await port.open({ baudRate: b, bufferSize: 240 }); // % 10，且不超过 USB 串口芯片 FIFO
+			this.writer = port.writable.getWriter();
+			this.port = port;
+			try {
+				await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+			} catch (e) {
+				this.log('该串口不支持 DTR/RTS 控制，激活时需要手动给价签断电上电', 'warn');
+			}
+			this.opened = true;
+			this.log('串口已打开 @ ' + b + ' baud（TX-SWS 单向，无回读）', 'ok');
+			this.emitState();
+			return true;
+		} catch (e) {
+			this.port = null; this.writer = null; this.opened = false;
+			this.log('打开串口失败：' + ((e && e.message) || e), 'err');
+			this.emitState();
+			return false;
+		}
+	};
+
+	SWSFlasher.prototype.close = async function () {
+		if (this.writer) {
+			try { await this.writer.close(); } catch (e) { /* 队列里还有数据 */ }
+			try { this.writer.releaseLock(); } catch (e) { /* 已释放 */ }
+			this.writer = null;
+		}
+		if (this.port) {
+			try { await this.port.close(); } catch (e) { /* 已断开 */ }
+			this.port = null;
+		}
+		this.opened = false;
+		this.log('串口已关闭', 'ok');
+		this.emitState();
+	};
+
+	SWSFlasher.prototype.writeRaw = async function (bytes) {
+		if (!this.writer || !this.opened) throw new Error('串口未打开');
+		return this.writer.write(bytes);
+	};
+
+	SWSFlasher.prototype.abort = function () {
+		if (!this.busy) return;
+		this.abortFlag = true;
+		this.log('已请求中止，当前这一帧写完就停下', 'warn');
+	};
+
+	/* 统一的任务外壳：忙锁 + 中止标志 + try/finally。
+	 * 原页面在 FlashWrite() 抛异常时所有按钮都会永远 disabled，这里彻底杜绝。 */
+	SWSFlasher.prototype.run = async function (label, fn) {
+		if (this.busy) return false;
+		if (!this.opened) { this.log('请先打开串口', 'err'); return false; }
+		this.busy = true;
+		this.abortFlag = false;
+		this.emitState();
+		this.progress(0, label + '…', 'run');
+		var ok = false;
+		try {
+			await fn();
+			this.progress(100, label + '完成', 'done');
+			this.log(label + '：完成', 'ok');
+			ok = true;
+		} catch (e) {
+			var msg = (e && e.message) || String(e);
+			this.progress(-1, label + '失败：' + msg, 'err');
+			this.log(label + '失败：' + msg, 'err');
+		} finally {
+			this.busy = false;
+			this.abortFlag = false;
+			this.emitState();
+		}
+		return ok;
+	};
+
+	/* ---------------- 底层 SWS / SPI flash 命令 ---------------- */
+	SWSFlasher.prototype.flashByteCmd = async function (cmd) {
+		await this.writeRaw(encode(0x0D, u8([0x00])));                 // cns low
+		return this.writeRaw(encode(0x0C, u8([cmd & 0xFF, 0x01])));   // cmd + cns high
+	};
+	SWSFlasher.prototype.flashWriteEnable = function () { return this.flashByteCmd(0x06); };
+	SWSFlasher.prototype.flashWakeUp = function () { return this.flashByteCmd(0xAB); };
+	SWSFlasher.prototype.softReset = function () {
+		return this.writeRaw(encode(0x06F, u8([0x20])));
+	};
+	SWSFlasher.prototype.flashUnlockRaw = async function () {
+		await this.writeRaw(encode(0x0D, u8([0x00])));
+		await this.writeRaw(encode(0x0C, u8([0x01])));
+		await this.writeRaw(encode(0x0C, u8([0x00])));
+		return this.writeRaw(encode(0x0C, u8([0x00, 0x01])));
+	};
+	SWSFlasher.prototype.writeFifo = async function (addr, data) {
+		await this.writeRaw(encode(0x00B3, u8([0x80])));   // 进入 FIFO 模式（地址不自增）
+		await this.writeRaw(encode(addr, data));
+		return this.writeRaw(encode(0x00B3, u8([0x00]))); // 回到普通模式
+	};
+	SWSFlasher.prototype.sectorErase = async function (addr) {
+		await this.flashWriteEnable();
+		await this.writeRaw(encode(0x0D, u8([0x00])));
+		await this.writeRaw(encode(0x0C, u8([0x20])));
+		await this.writeRaw(encode(0x0C, u8([(addr >> 16) & 0xFF])));
+		await this.writeRaw(encode(0x0C, u8([(addr >> 8) & 0xFF])));
+		await this.writeRaw(encode(0x0C, u8([addr & 0xFF, 0x01])));
+		return sleep(300);   // 扇区擦除典型耗时，芯片内部完成
+	};
+	SWSFlasher.prototype.writeFlashBlock = async function (addr, data) {
+		await this.flashWriteEnable();
+		await this.writeRaw(encode(0x0D, u8([0x00])));
+		var blk = new Uint8Array(4 + data.length);
+		blk[0] = 0x02;
+		blk[1] = (addr >> 16) & 0xFF;
+		blk[2] = (addr >> 8) & 0xFF;
+		blk[3] = addr & 0xFF;
+		blk.set(data, 4);
+		await this.writeFifo(0x0C, blk);
+		await this.writeRaw(encode(0x0D, u8([0x01])));   // cns high，启动页编程
+		return sleep(10);
+	};
+	SWSFlasher.prototype.signalsReset = async function (ms) {
+		if (!this.port || !this.port.setSignals) return;
+		await this.port.setSignals({ dataTerminalReady: true, requestToSend: true });
+		await sleep(ms);
+		await this.port.setSignals({ dataTerminalReady: false, requestToSend: false });
+	};
+
+	/* 激活窗口：拉 DTR/RTS 复位 → 软复位 → 在 atime 内持续写 0x0602=0x05
+	 * 把 CPU 摁在 stop 状态，等 SWS 接管。三线接法（RTS 未接 NRST）时，
+	 * 用户必须在这个窗口里手动断/通 3V3。 */
+	SWSFlasher.prototype.activate = async function (ms) {
+		var stop = encode(0x0602, u8([0x05]));
+		this.log('复位 DTR/RTS（100 ms）…');
+		try { await this.signalsReset(100); }
+		catch (e) { this.log('DTR/RTS 复位失败，请手动断电上电：' + (e.message || e), 'warn'); }
+		await this.softReset();
+		this.log('保持 CPU 停止以进入 SWS（' + (ms / 1000).toFixed(1) + ' 秒）…', 'warn');
+		if (ms >= 1000)
+			this.log('若 RTS 没接 NRST：请趁这几秒把价签 3V3 断开再接通', 'warn');
+		var t0 = Date.now(), frames = 0;
+		while (Date.now() - t0 < ms) {
+			if (this.abortFlag) throw new Error('已中止');
+			await this.writeRaw(stop);
+			frames++;
+			// 每 16 帧让出一次宏任务，避免纯微任务循环把界面卡死
+			if ((frames & 15) === 0) await sleep(0);
+		}
+		await this.writeRaw(encode(0x00B2, u8([55])));   // 设定 SWS 速率
+		await this.writeRaw(stop);
+		await this.flashWakeUp();                        // 0xAB 唤醒 SPI flash
+		this.log('SWS 已激活（保持帧 ' + frames + ' 个）', 'ok');
+	};
+
+	/* ---------------- 面向界面的四个动作 ---------------- */
+	SWSFlasher.prototype.writeImage = async function () {
+		if (!this.image) throw new Error('尚未选择固件');
+		var t0 = Date.now();
+		await this.activate(this.activation());
+		var len = this.image.length, addr = 0;
+		var sectors = Math.ceil(len / SECTOR), sec = 0;
+		this.log('开始写入 ' + len + ' 字节到 0x000000（每 4 KB 扇区先擦后写，共 ' + sectors + ' 个）…');
+		while (addr < len) {
+			if (this.abortFlag) throw new Error('已中止，Flash 处于半写入状态，请重新烧录');
+			if ((addr & 0x0FFF) === 0) {
+				sec++;
+				this.progress(addr / len * 100,
+					'擦除扇区 ' + sec + '/' + sectors + ' @ 0x' + hex(addr, 6), 'run');
+				await this.sectorErase(addr);
+			}
+			var n = Math.min(BLOCK, len - addr);   // 每轮重算，不复用上一轮的块长
+			await this.writeFlashBlock(addr, this.image.subarray(addr, addr + n));
+			addr += n;
+			if ((addr & 0x7FF) === 0 || addr >= len) {
+				this.progress(addr / len * 100,
+					'写入 0x' + hex(addr, 6) + ' · ' + addr + '/' + len + ' 字节', 'run');
+				await sleep(0);
+			}
+		}
+		var secs = ((Date.now() - t0) / 1000).toFixed(1);
+		this.log('写入完成（' + secs + ' 秒），镜像 CRC32 0x' + hex(this.imageCrc, 8) +
+			'。TX-SWS 没有回读通道，无法在线校验。', 'ok');
+		await this.softReset();
+		this.log('已发送软复位；等设备重新广播后，用 BLE 0xFE 回读版本确认。', 'ok');
+	};
+
+	SWSFlasher.prototype.unlockFlash = async function () {
+		await this.activate(this.activation());
+		await this.flashWriteEnable();
+		await this.flashUnlockRaw();
+		this.progress(50, '等待 Flash 内部解锁完成（3.5 秒）', 'run');
+		await sleep(3500);
+		this.log('已解除 Flash 写保护（0x01 状态寄存器清零）', 'ok');
+	};
+
+	SWSFlasher.prototype.eraseFlash = async function () {
+		await this.activate(this.activation());
+		await this.flashWriteEnable();
+		await this.flashByteCmd(0x60);            // chip erase
+		this.progress(50, '等待全片擦除完成（3.5 秒）', 'run');
+		await sleep(3500);
+		this.log('全片擦除完成。注意 0x76000 的 MAC、0x77000 的射频校准、' +
+			'0x78100 的设置记录也会一起被擦掉，重烧后需重新配置。', 'warn');
+	};
+
+	SWSFlasher.prototype.resetMcu = async function () {
+		await this.activate(this.activation());
+		await this.softReset();
+		this.log('已发送软复位，设备应马上重新运行 Flash 里的固件', 'ok');
+	};
+
+	SWSFlasher.prototype.write = function () { return this.run('写入固件', this.writeImage.bind(this)); };
+	SWSFlasher.prototype.unlock = function () { return this.run('解锁 Flash', this.unlockFlash.bind(this)); };
+	SWSFlasher.prototype.erase = function () { return this.run('全片擦除', this.eraseFlash.bind(this)); };
+	SWSFlasher.prototype.reset = function () { return this.run('软复位 MCU', this.resetMcu.bind(this)); };
+
+	root.SWSFlasher = SWSFlasher;
+})(typeof window !== 'undefined' ? window : globalThis);
+	</script>
+<script id="diag-script">
+// GENERATED by tools/gen_diag_layout.py -- DO NOT EDIT BY HAND.
+// Source: tools/diag_layout.json
+const DIAG_LAYOUT = {
+  "version": 3,
+  "reply_cmd": 11,
+  "length": 43,
+  "buffer_len": 64,
+  "note": "Single source of truth for BLE 0x0B status. gen_diag_layout.py generates Firmware/src/ble_diag.h and web_tools/diag_layout.js from this file; tools/ble_status.py reads it directly. Older firmware replies with 9/12/15/17/18/22/32/34/42 bytes - every consumer must parse defensively by length. Bytes 34..41 (v4.2.21 / ABI 6) append the persisted settings snapshot; byte 42 (v4.2.22 / ABI 7) adds the persisted boot scene, which differs from [1] whenever a transient scene (5 picture / 6 OTA) is on screen. NOTE: both web pages load web_tools/diag_layout.js and read the packet through DIAG.u8/u16/has by field name, so a layout change only needs gen_diag_layout.py to be re-run - no manual page edits.",
+  "fields": [
+    {
+      "name": "cmd",
+      "index": 0,
+      "type": "u8",
+      "desc": "0x0B"
+    },
+    {
+      "name": "scene",
+      "index": 1,
+      "type": "u8",
+      "desc": "0 设备信息 1 时钟 2 月历 3 日期 4 倒计时 5 图片/样张 6 OTA（v4.2.38 / ABI 12 起；旧编号 0 图片 7 快刷时钟）"
+    },
+    {
+      "name": "pic_ready",
+      "index": 2,
+      "type": "u8",
+      "desc": "epd_buffer 里是主机位图"
+    },
+    {
+      "name": "pending",
+      "index": 3,
+      "type": "u8",
+      "desc": "0x08 流式刷新待处理"
+    },
+    {
+      "name": "rx_hi",
+      "index": 4,
+      "type": "u8",
+      "desc": "累计 plane 字节高 8 位（一帧 30000）"
+    },
+    {
+      "name": "rx_lo",
+      "index": 5,
+      "type": "u8",
+      "desc": "累计 plane 字节低 8 位"
+    },
+    {
+      "name": "refreshes",
+      "index": 6,
+      "type": "u8",
+      "desc": "成功整刷次数"
+    },
+    {
+      "name": "state",
+      "index": 7,
+      "type": "u8",
+      "desc": "0 空闲 / 1 待休眠 / 2 刷新中 / 3 窗口刷新"
+    },
+    {
+      "name": "ticks_hi",
+      "index": 8,
+      "type": "u8",
+      "desc": "主循环圈数高 8 位"
+    },
+    {
+      "name": "ticks_lo",
+      "index": 9,
+      "type": "u8",
+      "desc": "主循环圈数低 8 位"
+    },
+    {
+      "name": "block_hi",
+      "index": 10,
+      "type": "u8",
+      "desc": "最长单次阻塞 ms 高 8 位（读后清零）"
+    },
+    {
+      "name": "block_lo",
+      "index": 11,
+      "type": "u8",
+      "desc": "最长单次阻塞 ms 低 8 位"
+    },
+    {
+      "name": "octets",
+      "index": 12,
+      "type": "u8",
+      "desc": "有效 LL 包长（27 = DLE 未生效，251 = 生效）"
+    },
+    {
+      "name": "interval_hi",
+      "index": 13,
+      "type": "u8",
+      "desc": "连接间隔高 8 位（1.25ms 单位）"
+    },
+    {
+      "name": "interval_lo",
+      "index": 14,
+      "type": "u8",
+      "desc": "连接间隔低 8 位"
+    },
+    {
+      "name": "dle_status",
+      "index": 15,
+      "type": "u8",
+      "desc": "LL_LENGTH_REQ 结果：0xFF 从未尝试，0 已入队"
+    },
+    {
+      "name": "dle_tries",
+      "index": 16,
+      "type": "u8",
+      "desc": "DLE 尝试次数"
+    },
+    {
+      "name": "refresh_flags",
+      "index": 17,
+      "type": "bits",
+      "desc": "bit0 BUSY 超时 / bit1 开始时 BUSY 未释放 / bit2 BUSY 从未拉高 / bit3 环形区溢出 / bit4 页面刷新超时 / bit5 页面刷新 BUSY 从未拉高 / bit6 页面刷新中"
+    },
+    {
+      "name": "busy_raw",
+      "index": 18,
+      "type": "u8",
+      "desc": "BUSY 引脚当前电平"
+    },
+    {
+      "name": "refreshing",
+      "index": 19,
+      "type": "u8",
+      "desc": "1 = 流式刷新进行中"
+    },
+    {
+      "name": "busy_pre",
+      "index": 20,
+      "type": "u8",
+      "desc": "刷新起点 EPD_init() 前 BUSY（0xFF 未采样）"
+    },
+    {
+      "name": "busy_post",
+      "index": 21,
+      "type": "u8",
+      "desc": "刷新起点 EPD_init() 后 BUSY（0xFF 未采样）"
+    },
+    {
+      "name": "part_ms_hi",
+      "index": 22,
+      "type": "u8",
+      "desc": "上次 0x0E 窗口刷新耗时 ms 高 8 位"
+    },
+    {
+      "name": "part_ms_lo",
+      "index": 23,
+      "type": "u8",
+      "desc": "上次 0x0E 窗口刷新耗时 ms 低 8 位"
+    },
+    {
+      "name": "written",
+      "index": 24,
+      "type": "bits",
+      "desc": "bit0 0x24 已写 / bit1 0x26 已写；bit4..7 = wait_idle 超时累计（饱和 15）"
+    },
+    {
+      "name": "ring_plane",
+      "index": 25,
+      "type": "u8",
+      "desc": "环形区数据所属平面"
+    },
+    {
+      "name": "spi_plane",
+      "index": 26,
+      "type": "u8",
+      "desc": "面板游标所在平面（0 = 需重新选择）"
+    },
+    {
+      "name": "plane_pending",
+      "index": 27,
+      "type": "u8",
+      "desc": "0x06 尚未生效的平面"
+    },
+    {
+      "name": "ring_head_hi",
+      "index": 28,
+      "type": "u8",
+      "desc": "环形区写指针高 8 位"
+    },
+    {
+      "name": "ring_head_lo",
+      "index": 29,
+      "type": "u8",
+      "desc": "环形区写指针低 8 位"
+    },
+    {
+      "name": "session",
+      "index": 30,
+      "type": "u8",
+      "desc": "流式会话进行中"
+    },
+    {
+      "name": "ring_tail_lo",
+      "index": 31,
+      "type": "u8",
+      "desc": "环形区读指针低 8 位"
+    },
+    {
+      "name": "temp_veb_hi",
+      "index": 32,
+      "type": "u8",
+      "desc": "温度传感器 VEB 原始读数 mV 高 8 位（0 = 尚未采样）"
+    },
+    {
+      "name": "temp_veb_lo",
+      "index": 33,
+      "type": "u8",
+      "desc": "VEB 低 8 位；落在 300..1200 之外表示该次采样被丢弃"
+    },
+    {
+      "name": "temp_offset",
+      "index": 34,
+      "type": "i8",
+      "desc": "温度校准偏移，0.1℃ 单位的有符号字节（0xFB 写入，断电保留）"
+    },
+    {
+      "name": "birth_month",
+      "index": 35,
+      "type": "u8",
+      "desc": "重要日月 1..12，0 = 未设置（0xE4 写入）；历法见 [41] bit5"
+    },
+    {
+      "name": "birth_day",
+      "index": 36,
+      "type": "u8",
+      "desc": "重要日日：农历 1..30（非闰月）/ 公历 1..31（2/29 在平年按 2/28 计算），历法见 [41] bit5"
+    },
+    {
+      "name": "cd_label",
+      "index": 37,
+      "type": "u8",
+      "desc": "主倒计时标签 0..3（0xE3 写入）"
+    },
+    {
+      "name": "cd_year",
+      "index": 38,
+      "type": "u8",
+      "desc": "主目标年 = 2000 + 此值"
+    },
+    {
+      "name": "cd_month",
+      "index": 39,
+      "type": "u8",
+      "desc": "主目标公历月 1..12"
+    },
+    {
+      "name": "cd_day",
+      "index": 40,
+      "type": "u8",
+      "desc": "主目标公历日 1..31"
+    },
+    {
+      "name": "cfg_flags",
+      "index": 41,
+      "type": "bits",
+      "desc": "bit0 重要日已设置 / bit1 温度已采样 / bit2 设置待写入 flash / bit3 VEB 在 300..1200 有效窗口 / bit4 持久化场景与当前显示场景不同 / bit5 重要日为公历（0 = 农历，需 v4.2.32 / ABI 9） / bit6 名字位图 CRC 通过（0 = 正在显示内置「重要」，需重发 0xE9）"
+    },
+    {
+      "name": "boot_scene",
+      "index": 42,
+      "type": "u8",
+      "desc": "断电重启后恢复的场景 0..4（settings.scene）；5 图片 / 6 OTA 从不持久化"
+    }
+  ]
+};
+
+// Named accessors for the 0x0B reply. Both web pages MUST use these
+// instead of literal byte indices, so a layout change only needs a
+// regeneration and never a manual edit of handleStatusBytes().
+// u8/u16 return `fallback` (default null) when the reply is too short,
+// which keeps older firmwares (9/12/15/.../42 byte replies) working.
+const DIAG = (function (layout) {
+  const idx = {};
+  layout.fields.forEach(function (f) { idx[f.name] = f.index; });
+  function need(name) {
+    if (!(name in idx)) throw new Error('unknown 0x0B field: ' + name);
+    return idx[name];
+  }
+  function has(b, name) { return !!b && b.length > need(name); }
+  function u8(b, name, fallback) {
+    return has(b, name) ? b[need(name)]
+      : (fallback === undefined ? null : fallback);
+  }
+  function u16(b, hi, lo, fallback) {
+    const h = u8(b, hi, null), l = u8(b, lo, null);
+    return (h === null || l === null)
+      ? (fallback === undefined ? null : fallback) : (h << 8) | l;
+  }
+  return { layout: layout, index: need, has: has, u8: u8, u16: u16 };
+})(DIAG_LAYOUT);
+	</script>
+	<style>
+		:root {
+			--bg: #eceff5;
+			--card: #ffffff;
+			--ink: #161b22;
+			--ink-2: #4d5766;
+			--ink-3: #8b95a5;
+			--line: #e5e9f0;
+			--line-2: #d5dce7;
+			--accent: #c8382f;
+			--accent-soft: #fdeceb;
+			--blue: #2f6fed;
+			--green: #1f9d55;
+			--r: 14px;
+			--shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 14px 34px -26px rgba(16, 24, 40, .55);
+			--mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+		}
+		* { padding: 0; margin: 0; box-sizing: border-box; }
+		html { -webkit-text-size-adjust: 100%; }
+		body {
+			font-family: -apple-system, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+			background:
+				radial-gradient(1100px 460px at 78% -12%, #ffffff 0, rgba(255, 255, 255, 0) 70%),
+				linear-gradient(180deg, #f7f9fd 0, var(--bg) 420px);
+			background-attachment: fixed;
+			color: var(--ink);
+			padding: 20px 20px 40px;
+			max-width: 1440px;
+			margin: 0 auto;
+			-webkit-font-smoothing: antialiased;
+		}
+
+		/* ================= 骨架：左导航 / 中操作 / 右日志 ================= */
+		.shell {
+			display: grid;
+			grid-template-columns: 212px minmax(0, 1fr) 392px;
+			gap: 16px;
+			align-items: start;
+		}
+
+		.card {
+			background: var(--card);
+			border: 1px solid var(--line);
+			border-radius: var(--r);
+			padding: 18px;
+			box-shadow: var(--shadow);
+			min-width: 0;
+		}
+		.card-head {
+			display: flex; align-items: center; justify-content: space-between;
+			gap: 10px; margin-bottom: 14px;
+		}
+		h2 {
+			display: flex; align-items: center; gap: 9px;
+			font-size: 13.5px; font-weight: 600; letter-spacing: .02em; color: var(--ink);
+		}
+		h2::before {
+			content: ""; width: 3px; height: 13px; border-radius: 2px;
+			background: var(--accent); flex: none;
+		}
+		.card-head .hintline { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+
+		/* ================= 左栏 ================= */
+		.side {
+			position: sticky; top: 20px;
+			display: flex; flex-direction: column; gap: 14px;
+			background: var(--card);
+			border: 1px solid var(--line);
+			border-radius: var(--r);
+			padding: 16px 14px;
+			box-shadow: var(--shadow);
+		}
+		.brand { display: flex; align-items: center; gap: 10px; padding: 0 2px; }
+		.logo {
+			width: 34px; height: 34px; flex: none; border-radius: 10px;
+			display: grid; place-items: center;
+			background: linear-gradient(160deg, #d2463c, #a92c24);
+			color: #fff; font: 700 13px/1 var(--mono); letter-spacing: -.02em;
+			box-shadow: 0 8px 16px -12px rgba(200, 56, 47, .9), inset 0 1px 0 rgba(255, 255, 255, .18);
+		}
+		.brand h1 { font-size: 14px; font-weight: 700; letter-spacing: .01em; line-height: 1.25; }
+		.brand p { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+		/* 连接区 */
+		.conn {
+			border: 1px solid var(--line); border-radius: 12px;
+			background: linear-gradient(180deg, #fbfcfe, #f6f8fc);
+			padding: 11px;
+		}
+		.pill {
+			display: inline-flex; align-items: center; gap: 7px; width: 100%;
+			font-size: 12px; font-weight: 600; padding: 6px 10px;
+			border-radius: 8px; border: 1px solid var(--line);
+			background: #fff; color: var(--ink-2);
+			box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
+		}
+		.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #c3cad6; flex: none; }
+		.pill[data-state="on"] { color: #146c40; border-color: #cbe7d8; background: #f2fbf6; }
+		.pill[data-state="on"]::before { background: #22a06b; box-shadow: 0 0 0 3px rgba(34, 160, 107, .16); }
+		.pill[data-state="busy"] { color: #8a5a00; border-color: #f0dfb2; background: #fffaeb; }
+		.pill[data-state="busy"]::before { background: #e0a020; box-shadow: 0 0 0 3px rgba(224, 160, 32, .16); }
+		/* 侧栏内宽只有 ~162 px，三个控件挤一行必然溢出把文字压断：
+		   主按钮独占一行，第二行左边「重连」、右边「全部」。 */
+		.conn-btns {
+			display: grid; grid-template-columns: 1fr auto;
+			gap: 6px; margin-top: 8px; align-items: center;
+		}
+		.conn-btns > #connectbutton { grid-column: 1 / -1; width: 100%; }
+		.conn-btns > button.sm { width: 100%; }
+		.scanall {
+			justify-self: end;
+			display: inline-flex; align-items: center; gap: 5px;
+			font-size: 11.5px; color: var(--ink-3); white-space: nowrap; cursor: pointer;
+			padding: 2px 1px; border-radius: 6px;
+		}
+		.scanall:hover { color: var(--ink-2); }
+		.scanall input[type="checkbox"] {
+			width: 13px; height: 13px; margin: 0; accent-color: var(--accent); cursor: pointer;
+		}
+
+		/* 导航 */
+		.nav { display: flex; flex-direction: column; gap: 3px; }
+		.navitem {
+			display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+			padding: 9px 10px; border-radius: 10px;
+			border: 1px solid transparent; background: transparent;
+			color: var(--ink-2); cursor: pointer; font: inherit;
+			transition: background .15s, color .15s, border-color .15s;
+		}
+		.navitem svg { width: 17px; height: 17px; flex: none; opacity: .72; }
+		.navitem span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+		.navitem b { font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: .01em; }
+		.navitem i { font-style: normal; font-size: 11px; color: var(--ink-3); }
+		.navitem:hover { background: #f5f8fc; }
+		.navitem.active {
+			background: var(--accent-soft); border-color: #f4d3d0;
+		}
+		.navitem.active svg, .navitem.active b { color: #a52a22; }
+		.navitem.active svg { opacity: 1; }
+		.navitem.active i { color: #b2695f; }
+		.side-foot {
+			margin-top: auto; padding-top: 12px; border-top: 1px dashed var(--line);
+			font: 11px/1.7 var(--mono); color: var(--ink-3);
+		}
+
+		/* ================= 中栏 ================= */
+		.main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+		.panel { display: flex; flex-direction: column; gap: 16px; }
+		.panel[hidden] { display: none !important; }
+
+		/* ================= 右栏日志 ================= */
+		.logside {
+			position: sticky; top: 20px;
+			height: calc(100vh - 40px); min-height: 440px;
+			display: flex; flex-direction: column;
+			background: var(--card);
+			border: 1px solid var(--line);
+			border-radius: var(--r);
+			padding: 16px 16px 12px;
+			box-shadow: var(--shadow);
+		}
+		.log-head { display: flex; align-items: center; gap: 9px; }
+		.log-head h2 { flex: 1 1 auto; }
+		.log-num {
+			font: 600 10.5px/1 var(--mono); color: var(--ink-3);
+			background: #f2f5f9; border: 1px solid var(--line);
+			border-radius: 999px; padding: 3px 7px;
+		}
+		.log-tools { display: flex; gap: 2px; }
+		.log-filter { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 11px; }
+		.chip {
+			font-size: 11.5px; font-weight: 500; padding: 4px 9px; border-radius: 999px;
+			border: 1px solid var(--line); background: #fff; color: var(--ink-3);
+			cursor: pointer; transition: all .15s;
+		}
+		.chip:hover { background: #f4f7fb; color: var(--ink-2); }
+		.chip.active {
+			background: #1b2232; border-color: #1b2232; color: #fff;
+			box-shadow: 0 4px 10px -8px rgba(16, 24, 40, .9);
+		}
+
+		#log {
+			flex: 1 1 auto; min-height: 0; margin-top: 10px;
+			overflow-y: auto;
+			padding: 11px 12px; border-radius: 11px;
+			border: 1px solid #1b2232; background: #0e1116;
+			color: #cbd3e1; font: 11.5px/1.6 var(--mono);
+			scrollbar-width: thin; scrollbar-color: #2b3547 transparent;
+			box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04);
+		}
+		#log::-webkit-scrollbar { width: 8px; }
+		#log::-webkit-scrollbar-thumb { background: #2b3547; border-radius: 4px; }
+		#log::-webkit-scrollbar-thumb:hover { background: #3a4761; }
+		.ln { display: flex; gap: 6px; align-items: baseline; padding: 1.5px 0; }
+		.ln + .ln { border-top: 1px solid rgba(255, 255, 255, .035); }
+		.lt { color: #5c687e; flex: none; font-size: 11px; }
+		.tag {
+			flex: none; font-size: 9.5px; font-weight: 700; letter-spacing: .04em;
+			padding: 1px 4px; border-radius: 3px; line-height: 1.5;
+		}
+		.tag-img  { background: #16324f; color: #7fb2ff; }
+		.tag-time { background: #14342a; color: #6fd3a2; }
+		.tag-evt  { background: #2c2340; color: #c3a6ff; }
+		.tag-ota  { background: #3d1d1b; color: #ff9c8d; }
+		.tag-flash{ background: #16283c; color: #8ac6ff; }
+		.tag-conn { background: #262b36; color: #aeb9cc; }
+		.tag-sys  { background: #20242d; color: #8b95a5; }
+		.lx { flex: 1 1 auto; word-break: break-word; min-width: 0; }
+		.lx.up { color: #79d1c3; }
+		.lx.down { color: #e3d38c; }
+		.lx.ok { color: #82b3ff; }
+		.lx.warn { color: #e8b75c; }
+		.lx.err { color: #ff8f7a; }
+		.log-foot {
+			display: flex; align-items: center; justify-content: space-between;
+			gap: 8px; margin-top: 9px; font-size: 11px; color: var(--ink-3);
+		}
+		.log-foot label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+
+		/* ================= 按钮 / 表单 ================= */
+		button {
+			font: inherit; font-size: 13px; font-weight: 500;
+			padding: 8px 13px; border-radius: 9px;
+			border: 1px solid var(--line); background: #fff; color: var(--ink);
+			cursor: pointer; white-space: nowrap;
+			transition: background .15s, border-color .15s, box-shadow .15s, transform .06s;
+		}
+		button:hover:not(:disabled) { background: #f4f7fb; border-color: var(--line-2); }
+		button:active:not(:disabled) { transform: translateY(1px); }
+		button:focus-visible { outline: 2px solid #cfe0fb; outline-offset: 1px; }
+		button:disabled { opacity: .42; cursor: not-allowed; }
+		button.secondary { background: #f1faf5; border-color: #cdebd9; color: #17703f; }
+		button.secondary:hover:not(:disabled) { background: #e6f7ee; border-color: #b6e2cb; }
+		button.primary-lg {
+			background: linear-gradient(180deg, #d2463c, #b8342b);
+			border-color: #a92c24; color: #fff;
+			font-size: 14px; font-weight: 600; padding: 11px 18px; width: 100%;
+			box-shadow: 0 10px 20px -14px rgba(200, 56, 47, .95), inset 0 1px 0 rgba(255, 255, 255, .16);
+		}
+		button.primary-lg:hover:not(:disabled) {
+			background: linear-gradient(180deg, #dc5045, #c23c32); border-color: #a92c24;
+		}
+		button.ghost { background: transparent; border-color: transparent; color: var(--ink-3); padding: 5px 8px; font-weight: 400; }
+		button.ghost:hover:not(:disabled) { background: #f2f5f9; color: var(--ink-2); }
+		button.sm { font-size: 12px; padding: 5px 9px; border-radius: 8px; }
+		/* APPLY 会先擦 0x0000 再回写，中途断电只能 SWS 救砖，所以做成红色实心 */
+		button.danger {
+			background: #fff2f1; border-color: #f2c4c0; color: #a52a22; font-weight: 600; width: 100%;
+		}
+		button.danger:hover:not(:disabled) { background: #ffe7e5; border-color: #e9a9a3; }
+
+		label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+		select, input[type=number] {
+			font: inherit; font-size: 12.5px; color: var(--ink);
+			padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+			background: #fff; transition: border-color .15s, box-shadow .15s;
+		}
+		select:hover, input[type=number]:hover { border-color: var(--line-2); }
+		select:focus, input:focus { outline: none; border-color: #b9cdf3; box-shadow: 0 0 0 3px #eaf1fd; }
+		input[type=file] {
+			font: inherit; font-size: 12px; color: var(--ink-2); max-width: 100%;
+			padding: 5px 7px; border: 1px dashed var(--line-2); border-radius: 8px; background: #fafbfd;
+		}
+		input[type=file]:hover { border-color: #b9cdf3; background: #fff; }
+		input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; }
+
+		.toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+		.toolbar + .toolbar { margin-top: 10px; }
+		.divider { height: 1px; background: var(--line); margin: 14px 0; }
+
+		/* ================= 画布 ================= */
+		.canvas-wrap {
+			margin-top: 4px; padding: 14px; border-radius: 12px;
+			border: 1px solid var(--line); background:
+				linear-gradient(135deg, #f8fafd, #edf1f7);
+			display: flex; justify-content: center; position: relative;
+		}
+		.canvas-wrap::after {
+			content: "400 × 300"; position: absolute; right: 18px; bottom: 12px;
+			font: 10.5px var(--mono); color: #a7b1c2; letter-spacing: .04em;
+		}
+		canvas {
+			display: block; width: 100%; max-width: 420px; height: auto;
+			border: 1px solid #c8cfdb; border-radius: 6px; background: #fff;
+			image-rendering: pixelated; cursor: crosshair; touch-action: none;
+			box-shadow: 0 6px 18px -10px rgba(16, 24, 40, .5);
+		}
+		.legend {
+			display: flex; flex-wrap: wrap; gap: 14px; margin-top: 12px;
+			font-size: 12px; color: var(--ink-3);
+		}
+		.legend span { display: inline-flex; align-items: center; gap: 5px; }
+		.color-dot {
+			display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+			box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .12);
+		}
+		.muted { color: var(--ink-3); font-size: 12px; }
+
+		/* ================= 时钟 ================= */
+		.clockgrid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 10px; }
+		.clockbox {
+			border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px;
+			background: linear-gradient(180deg, #fbfcfe, #f6f8fc);
+		}
+		.clockbox span { display: block; font-size: 11px; color: var(--ink-3); margin-bottom: 4px; letter-spacing: .04em; }
+		.clockbox b {
+			display: block; font: 600 15px/1.35 var(--mono); color: var(--ink);
+			word-break: break-all; letter-spacing: .01em;
+		}
+		#devclock { font-size: 12.5px; font-weight: 500; color: var(--ink-2); }
+
+		/* ================= 走时累加 ================= */
+		.driftgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+		.driftgrid .clockbox { padding: 9px 10px; }
+		.driftgrid .clockbox b { font-size: 12.5px; }
+		.driftgrid .clockbox b.fast { color: #8a5a00; }
+		.driftgrid .clockbox b.slow { color: #2f6fed; }
+		#trim-now { line-height: 1.8; }
+
+		/* ================= 课程表 ================= */
+		.tt-wrap { display: flex; flex-direction: column; gap: 14px; }
+		.tt-edit { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 940px; }
+		.tt-line { display: grid; grid-template-columns: 26px 92px repeat(6, minmax(0, 1fr)); gap: 3px; }
+		.tt-line > span {
+			display: flex; align-items: center; justify-content: center;
+			font: 500 11px/1 var(--mono); color: var(--ink-3);
+		}
+		.tt-line > input {
+			width: 100%; min-width: 0; font: inherit; font-size: 12px;
+			padding: 6px 3px; border: 1px solid var(--line); border-radius: 6px;
+			background: #fff; color: var(--ink); text-align: center;
+		}
+		.tt-line > input:focus { outline: 2px solid #cfe0fb; outline-offset: 0; border-color: #b9d3f7; }
+		.tt-line.tt-hd > input { font-weight: 600; background: #f7f9fc; }
+		.tt-prev {
+			border: 1px solid var(--line); border-radius: 10px; padding: 8px;
+			/* 418 = 400 画布 + padding 8x2 + border 1x2：预览必须 1:1，
+			   否则 canvas 会被缩成 398 px 再由 pixelated 采样，像素丢得
+			   不均匀，看着发毛（和屏上无关，纯粹是预览的问题）。 */
+			background: #fff; width: 418px; max-width: 100%; align-self: center;
+		}
+		.tt-prev canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+		.tt-prev .cap { font-size: 11px; color: var(--ink-3); text-align: center; margin-top: 6px; }
+		#trim-now b { font-family: var(--mono); }
+		/* 自定节日：10 行「序号 名字 历法 月 日」，两列排布 */
+		.evt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+		@media (max-width: 820px) { .evt-grid { grid-template-columns: 1fr; } }
+		.evt-head { font: 600 12px/1.6 inherit; color: var(--ink-2); margin-bottom: 6px; }
+		.evt-head span { font-weight: 400; color: var(--ink-3); margin-left: 6px; }
+		.evt-row {
+			display: grid; grid-template-columns: minmax(0, 1fr) 74px 52px 52px;
+			gap: 6px; align-items: center; margin-bottom: 6px;
+		}
+		.evt-row input, .evt-row select {
+			width: 100%; min-width: 0; font: inherit; font-size: 12px;
+			padding: 6px 5px; border: 1px solid var(--line); border-radius: 6px;
+			background: #fff; color: var(--ink);
+		}
+		.evt-row input.evt-name { text-align: left; }
+		.evt-row input[type=number] { text-align: center; }
+		.evt-row input:focus, .evt-row select:focus {
+			outline: 2px solid #cfe0fb; outline-offset: 0; border-color: #b9d3f7;
+		}
+		.evt-slots { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; }
+		.evt-slots label { display: flex; align-items: center; gap: 6px; }
+		.evt-slot {
+			font: inherit; font-size: 12px; padding: 6px 6px; max-width: 190px;
+			border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink);
+		}
+		/* 校准：只填「几天 + 几秒」，ppm 由页面换算 */
+		.calbox { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px;
+			padding: 12px 14px; background: var(--panel-2, rgba(0,0,0,.02)); }
+		.calrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+			font-size: 13px; margin-bottom: 8px; }
+		.calrow input { width: 76px; }
+		.calrow select { width: 68px; }
+		.calout { font-size: 13px; line-height: 1.7; margin: 4px 0 10px;
+			padding: 8px 10px; border-radius: 8px; background: var(--panel, #fff);
+			border: 1px dashed var(--line); }
+		.calout b { font-family: var(--mono); font-size: 14px; }
+		@media (max-width: 620px) {
+			.driftgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+		}
+
+		/* 万年历每周起始：场景卡里的一行小下拉 */
+		.wkpick { align-items: center; gap: 8px; }
+		.wkpick select {
+			font: inherit; font-size: 12px; padding: 5px 6px; min-width: 84px;
+			border: 1px solid var(--line); border-radius: 6px;
+			background: #fff; color: var(--ink);
+		}
+
+		/* ================= 场景格 ================= */
+		.scenes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }		.scenes button {
+			display: flex; align-items: center; justify-content: flex-start; gap: 9px;
+			padding: 9px 10px; border-radius: 10px; text-align: left;
+		}
+		.scenes button b {
+			flex: none; width: 22px; height: 22px; border-radius: 6px;
+			background: #f2f5f9; border: 1px solid var(--line);
+			font: 700 11px/20px var(--mono); text-align: center; color: var(--ink-2);
+		}
+		.scenes button:hover:not(:disabled) b { background: var(--accent-soft); border-color: #f4d3d0; color: #a52a22; }
+		.scenes button span { font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+		/* ================= OTA ================= */
+		.ota-info {
+			font-family: var(--mono); font-size: 11.5px; line-height: 1.7;
+			color: var(--ink-2); background: #f7f9fc; border: 1px solid var(--line);
+			border-radius: 9px; padding: 9px 11px; word-break: break-all;
+		}
+		.ota-info b { color: var(--ink); }
+		.ota-info.bad { background: #fff6f5; border-color: #f2d3cf; color: #a52a22; }
+		.ota-info.good { background: #f3fbf6; border-color: #cbe7d8; color: #146c40; }
+		progress {
+			-webkit-appearance: none; appearance: none;
+			width: 100%; height: 10px; border-radius: 999px; margin-top: 13px;
+			background: #eef1f6; border: 1px solid var(--line); overflow: hidden; display: block;
+		}
+		progress::-webkit-progress-bar { background: #eef1f6; border-radius: 999px; }
+		progress::-webkit-progress-value {
+			background: linear-gradient(90deg, #4a86f0, #2f6fed); border-radius: 999px;
+			transition: width .12s linear;
+		}
+		.ota-state { font: 11.5px/1.6 var(--mono); color: var(--ink-3); margin-top: 7px; }
+		.ota-state.done { color: var(--green); }
+		.ota-state.err { color: var(--accent); }
+
+		/* ================= 串口烧录（SWS 救砖） ================= */
+		progress.err::-webkit-progress-value { background: linear-gradient(90deg, #e06a5c, #c8382f); }
+		.sws-port { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+		.sws-port .pill { width: auto; flex: 1 1 auto; }
+		a.back {
+			font-size: 12px; color: var(--ink-2); text-decoration: none;
+			border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 6px 10px;
+		}
+		a.back:hover { background: #f7f9fc; border-color: var(--line-2); }
+		.pin-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+		.pin-grid div {
+			border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px;
+			background: linear-gradient(180deg, #fbfcfe, #f6f8fc);
+		}
+		.pin-grid b { display: block; font: 600 11.5px/1.5 var(--mono); color: var(--ink); }
+		.pin-grid span { font-size: 11px; color: var(--ink-3); }
+		.sws-note { font-size: 12px; color: var(--ink-3); line-height: 1.75; margin-top: 10px; }
+
+		/* 升级流程（填右侧空白 + 提醒顺序） */
+		.steps { display: flex; flex-direction: column; gap: 10px; }
+		.steps div {
+			display: flex; gap: 10px; align-items: flex-start;
+			font-size: 12.5px; color: var(--ink-2); line-height: 1.5;
+		}
+		.steps span {
+			flex: none; width: 19px; height: 19px; border-radius: 50%;
+			background: var(--accent-soft); color: #b8342b; border: 1px solid #f4d3d0;
+			font: 700 10.5px/17px var(--mono); text-align: center;
+		}
+
+		/* ================= 状态条（跨面板常驻） ================= */
+		#status {
+			position: sticky; top: 12px; z-index: 6;
+			padding: 10px 13px; border-radius: 10px;
+			background: #eff5ff; border: 1px solid #d8e5ff;
+			color: #23508f; font-size: 12.5px; line-height: 1.55;
+			box-shadow: 0 10px 22px -18px rgba(35, 80, 143, .9);
+			display: none;
+		}
+		#status.on { display: block; }
+		#status.done { background: #f2fbf6; border-color: #cbe7d8; color: #146c40; }
+		#status.err { background: #fff6f5; border-color: #f2d3cf; color: #a52a22; }
+
+		/* ================= 说明 ================= */
+		details.hint {
+			margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line);
+			font-size: 12.5px; color: var(--ink-3); line-height: 1.8;
+		}
+		details.hint summary {
+			cursor: pointer; color: var(--ink-2); font-weight: 500;
+			list-style: none; user-select: none;
+		}
+		details.hint summary::-webkit-details-marker { display: none; }
+		details.hint summary::before { content: "▸ 说明"; }
+		details.hint[open] summary::before { content: "▾ 收起"; }
+		details.hint > div { margin-top: 9px; }
+		.hint b { color: var(--ink-2); font-weight: 600; }
+		code, .k {
+			font: 11.5px var(--mono); color: #38455a;
+			background: #f2f5f9; border: 1px solid var(--line);
+			border-radius: 4px; padding: 1px 4px;
+		}
+
+		/* 说明面板 */
+		.doc { display: flex; flex-direction: column; gap: 18px; }
+		.doc section { font-size: 13px; line-height: 1.85; color: var(--ink-2); }
+		.doc h3 {
+			font-size: 12.5px; font-weight: 700; color: var(--ink); margin-bottom: 6px;
+			letter-spacing: .02em; display: flex; align-items: center; gap: 8px;
+		}
+		.doc h3 em {
+			font-style: normal; font: 700 9.5px/1 var(--mono); color: #a52a22;
+			background: var(--accent-soft); border: 1px solid #f4d3d0;
+			border-radius: 4px; padding: 3px 5px; letter-spacing: .04em;
+		}
+		.doc ol, .doc ul { margin: 4px 0 0 18px; }
+		.doc li { margin: 2px 0; }
+		.doc .warnbox {
+			border: 1px solid #f2d3cf; background: #fff7f6; color: #8a3a32;
+			border-radius: 9px; padding: 9px 11px; font-size: 12.5px; line-height: 1.7;
+		}
+
+		/* ================= 响应式 ================= */
+		@media (max-width: 1240px) {
+			.shell { grid-template-columns: 200px minmax(0, 1fr); }
+			.logside {
+				grid-column: 1 / -1; position: static; height: 360px; min-height: 0;
+			}
+		}
+		@media (max-width: 820px) {
+			body { padding: 14px 12px 32px; }
+			.shell { grid-template-columns: 1fr; gap: 12px; }
+			.side { position: static; padding: 12px; gap: 11px; }
+			.brand, .side-foot { display: none; }
+			.nav { flex-direction: row; overflow-x: auto; gap: 6px; padding-bottom: 2px; }
+			.nav::-webkit-scrollbar { height: 0; }
+			.navitem { width: auto; flex: none; padding: 8px 12px; }
+			.navitem span { flex-direction: row; }
+			.navitem i { display: none; }
+			.conn { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; }
+			.pill { width: auto; flex: 1 1 120px; }
+			.conn-btns { margin-top: 0; flex: 1 1 100%; }
+			.card { padding: 15px; }
+			.logside { height: 320px; }
+			.clockgrid { grid-template-columns: 1fr; }
+			.scenes { grid-template-columns: 1fr 1fr; }
+			.pin-grid { grid-template-columns: 1fr 1fr; }
+			#status { top: 8px; }
+		}
+		@media (max-width: 460px) {
+			.scenes { grid-template-columns: 1fr; }
+			.navitem b { font-size: 12.5px; }
+		}
+
+		/* ================================================================
+		   v7 · 视觉重整：顶部设备条 / 面板页头 / 分组标题 / 快捷操作
+		   统一的设计令牌，所有规则写在原样式之后以便覆盖旧值。
+		   ================================================================ */
+		:root {
+			--bg: #f4f6fb;
+			--card: #ffffff;
+			--ink: #172033;
+			--ink-2: #4a5568;
+			--ink-3: #8793a7;
+			--line: #e6eaf2;
+			--line-2: #d6ddea;
+			--accent: #b8332b;
+			--accent-soft: #fff1ef;
+			--r: 16px;
+			--shadow: 0 1px 2px rgba(19, 30, 55, .04), 0 18px 44px -32px rgba(19, 30, 55, .55);
+		}
+		body {
+			max-width: 1520px;
+			padding: 22px 24px 48px;
+			background:
+				radial-gradient(900px 420px at 12% -8%, #ffffff 0, rgba(255, 255, 255, 0) 68%),
+				radial-gradient(760px 380px at 92% 4%, #eaf1ff 0, rgba(234, 241, 255, 0) 70%),
+				linear-gradient(180deg, #f9fbff 0, var(--bg) 460px);
+		}
+
+		/* ---- 顶部设备条 ---- */
+		.topbar {
+			display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+			padding: 14px 18px; margin-bottom: 18px;
+			background: rgba(255, 255, 255, .88);
+			border: 1px solid var(--line); border-radius: var(--r);
+			box-shadow: var(--shadow);
+		}
+		.tb-brand { display: flex; align-items: center; gap: 12px; min-width: 220px; }
+		.tb-brand .logo { width: 40px; height: 40px; border-radius: 12px; font-size: 15px; }
+		.tb-brand h1 { font-size: 16px; letter-spacing: .02em; }
+		.tb-brand p { font-size: 11.5px; }
+		.tb-conn { flex: 1 1 320px; min-width: 270px; }
+		.tb-conn .conn {
+			display: flex; align-items: center; gap: 10px;
+			padding: 8px 10px; border-radius: 12px;
+		}
+		.tb-conn .pill { width: auto; flex: 0 0 auto; }
+		.tb-conn .conn-btns {
+			display: flex; gap: 6px; margin-top: 0; flex: 1 1 auto; align-items: center;
+		}
+		.tb-conn .conn-btns > #connectbutton { grid-column: auto; width: auto; }
+		.tb-conn .conn-btns > button.sm { width: auto; }
+		.tb-conn .scanall { justify-self: auto; }
+		.tb-meta { display: flex; gap: 6px; flex-wrap: wrap; }
+		.meta-chip {
+			font: 11px/1.5 var(--mono); color: var(--ink-2);
+			background: #f6f8fc; border: 1px solid var(--line);
+			border-radius: 999px; padding: 5px 10px; white-space: nowrap;
+		}
+		.meta-chip b { color: var(--ink); font-weight: 700; }
+
+		/* ---- 三栏骨架 ---- */
+		.shell { grid-template-columns: 224px minmax(0, 1fr) 400px; gap: 18px; }
+		.side { padding: 16px 12px; gap: 8px; }
+		.side-title {
+			display: flex; align-items: baseline; justify-content: space-between;
+			padding: 2px 8px 8px; font-size: 11px; font-weight: 700;
+			color: var(--ink-2); letter-spacing: .08em;
+		}
+		.side-title span { font: 9.5px var(--mono); color: var(--ink-3); letter-spacing: .1em; }
+		.nav-label {
+			padding: 12px 10px 4px; font-size: 10px; font-weight: 600;
+			color: var(--ink-3); letter-spacing: .14em;
+		}
+		.navitem { padding: 9px 11px; }
+		.navitem.active { box-shadow: inset 3px 0 0 var(--accent); }
+		.side-foot { font-size: 10.5px; line-height: 1.8; padding-top: 14px; }
+
+		.main { gap: 14px; }
+		.panel { gap: 14px; }
+		.card { padding: 20px; border-radius: var(--r); }
+		.card-head {
+			padding-bottom: 12px; margin-bottom: 16px;
+			border-bottom: 1px solid var(--line);
+		}
+		h2 { font-size: 14px; }
+		h2::before { width: 4px; height: 14px; }
+		.card-head .hintline {
+			font: 10.5px var(--mono); white-space: nowrap;
+			color: var(--ink-3); background: #f5f7fb;
+			border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px;
+		}
+
+		/* ---- 面板页头：标题 + 一句话说明 + 协议标签 ---- */
+		.page-head {
+			display: flex; align-items: flex-end; justify-content: space-between;
+			gap: 16px; flex-wrap: wrap; padding: 4px 2px 2px;
+		}
+		.ph-text h1 {
+			font-size: 22px; font-weight: 700; letter-spacing: -.01em;
+			color: var(--ink); line-height: 1.25;
+		}
+		.ph-text p { font-size: 12.5px; color: var(--ink-2); margin-top: 5px; line-height: 1.6; }
+		.ph-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+		.ph-chips span {
+			font: 10.5px/1.5 var(--mono); color: #2f5fae;
+			background: #eef4ff; border: 1px solid #d9e6ff;
+			border-radius: 6px; padding: 4px 8px; white-space: nowrap;
+		}
+
+		/* ---- 分组标题：编号 + 名称 + 引导线 ---- */
+		.group-head { display: flex; align-items: center; gap: 10px; margin: 6px 2px -4px; }
+		.group-head span {
+			flex: none; width: 24px; text-align: center;
+			font: 700 10px/20px var(--mono); color: #a52a22;
+			background: var(--accent-soft); border: 1px solid #f4d3d0; border-radius: 6px;
+		}
+		.group-head b { font-size: 13px; font-weight: 700; color: var(--ink); white-space: nowrap; }
+		.group-head i {
+			font-style: normal; font-size: 11.5px; color: var(--ink-3);
+			white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+		}
+		.group-head::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--line); }
+
+		/* ---- 常驻快捷操作 ---- */
+		.quickbar {
+			display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+			padding: 11px 14px; border-radius: 12px;
+			background: linear-gradient(180deg, #fff, #fbfcff);
+			border: 1px solid var(--line); box-shadow: var(--shadow);
+		}
+		.quickbar[hidden] { display: none !important; }
+		.qb-label { display: flex; flex-direction: column; gap: 1px; min-width: 96px; }
+		.qb-label b { font-size: 12.5px; }
+		.qb-label span { font-size: 10.5px; color: var(--ink-3); }
+		.qb-actions { display: flex; gap: 7px; flex-wrap: wrap; flex: 1 1 auto; }
+		.qb-actions button { padding: 7px 11px; font-size: 12px; border-radius: 9px; }
+		.qb-actions button em {
+			font-style: normal; font: 10px var(--mono);
+			color: var(--ink-3); margin-left: 4px;
+		}
+
+		/* ---- 折叠说明 / 文档 ---- */
+		details.hint {
+			margin-top: 16px; padding: 11px 12px 0;
+			border: 1px dashed var(--line-2); border-radius: 10px; background: #fbfcff;
+		}
+		details.hint summary { font-size: 12px; color: var(--ink-2); }
+		details.hint summary::before { content: "▸ 简要说明"; }
+		details.hint[open] summary::before { content: "▾ 收起"; }
+		details.hint > div { padding-bottom: 12px; }
+		.doc section { padding-bottom: 4px; border-bottom: 1px dashed var(--line); }
+		.doc section:last-child { border-bottom: 0; }
+		.doc h3 { font-size: 13px; }
+
+		/* ---- 自定节日：两列卡片式清单 ---- */
+		.evt-grid { grid-template-columns: 1fr; gap: 0; }
+		#evt-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; }
+		.evt-row {
+			grid-template-columns: 24px minmax(0, 1fr) 76px 52px 52px;
+			gap: 5px; margin-bottom: 0; padding: 5px 6px;
+			border: 1px solid var(--line); border-radius: 9px; background: #fcfdff;
+		}
+		.evt-no { font: 600 10px/1 var(--mono); color: var(--ink-3); text-align: center; }
+		.evt-head { font-size: 13px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+		.evt-slots {
+			display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+			gap: 8px; margin-bottom: 8px;
+		}
+		/* 名字框至少放得下 5 个汉字（90 px 位图在网页里按 5*12 px 显示还留余量）。
+		   1280 宽最大化时三栏会把中栏压到 570 px，两列一行只剩 ~230 px，
+		   没有这个下限名字框会被 grid 挤成 0 px（只剩一条竖线）。 */
+		.evt-row .evt-name { min-width: 84px; }
+		.evt-slots label {
+			display: flex; flex-direction: column; align-items: stretch; gap: 4px;
+			padding: 8px 10px; font-size: 11.5px; color: var(--ink-3);
+			border: 1px solid var(--line); border-radius: 9px; background: #fbfcff;
+		}
+		.evt-slot { width: 100%; max-width: none; }
+
+		/* ---- 场景 / 状态 / 日志 ---- */
+		.scenes button { border-radius: 11px; }
+		.scenes button b { width: 24px; height: 24px; line-height: 22px; }
+		.logside { padding: 18px; }
+		.log-head { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+		.log-filter { margin-top: 12px; }
+		.chip { font-size: 11px; }
+		#log { border-radius: 12px; }
+		#status { top: 14px; border-radius: 12px; }
+
+		/* ---- 响应式（覆盖旧规则） ----
+		   日志栏始终留在右侧（窄屏 820 以下才堆叠）。1280~1500 最大化时
+		   三栏会把中栏压到 ~570 px，两列节日行的名字框被挤成一条竖线；
+		   这里只收窄左栏与日志栏、压缩节日行的固定列，不挪动日志。 */
+		@media (min-width: 1241px) and (max-width: 1500px) {
+			.shell { grid-template-columns: 196px minmax(0, 1fr) 320px; gap: 14px; }
+			.card { padding: 16px; }
+			.evt-row {
+				grid-template-columns: 22px minmax(84px, 1fr) 64px 44px 44px;
+				gap: 4px;
+			}
+		}
+		@media (max-width: 1240px) {
+			.shell { grid-template-columns: 210px minmax(0, 1fr); }
+			.tb-meta { display: none; }
+			.logside { grid-column: 1 / -1; position: static; height: 360px; min-height: 0; }
+		}
+		@media (max-width: 820px) {
+			body { padding: 12px 12px 30px; }
+			.topbar { padding: 11px 12px; gap: 10px; margin-bottom: 12px; }
+			.tb-brand { min-width: 0; flex: 1 1 100%; }
+			.tb-conn { flex: 1 1 100%; min-width: 0; }
+			.tb-conn .conn { flex-wrap: wrap; gap: 8px; padding: 8px; }
+			.tb-conn .pill { flex: 1 1 110px; }
+			.tb-conn .conn-btns { flex: 1 1 100%; }
+			.shell { grid-template-columns: 1fr; gap: 12px; }
+			.side { position: static; padding: 10px; gap: 6px; }
+			.side-title, .nav-label, .side-foot { display: none; }
+			.nav { flex-direction: row; overflow-x: auto; gap: 6px; }
+			.navitem { width: auto; flex: none; padding: 8px 12px; }
+			.navitem span { flex-direction: row; }
+			.navitem i { display: none; }
+			.card { padding: 16px; }
+			.page-head { padding-top: 2px; }
+			.ph-text h1 { font-size: 19px; }
+			#evt-list { grid-template-columns: 1fr; }
+			.evt-slots { grid-template-columns: 1fr 1fr; }
+			.quickbar { padding: 10px; }
+			.qb-label { min-width: 0; flex: 1 1 100%; }
+			.logside { height: 320px; }
+			#status { top: 8px; }
+		}
+		@media (max-width: 520px) {
+			.evt-slots, .scenes { grid-template-columns: 1fr 1fr; }
+			.ph-chips { display: none; }
+		}
+	</style>
+<script>
+const bwrPalette = [
+  [0, 0, 0, 255],
+  [255, 255, 255, 255],
+  [255, 0, 0, 255]
+]
+
+const bwPalette = [
+  [0, 0, 0, 255],
+  [255, 255, 255, 255],
+]
+
+function dithering(ctx, width, height, threshold, type) {
+  const bayerThresholdMap = [
+    [  15, 135,  45, 165 ],
+    [ 195,  75, 225, 105 ],
+    [  60, 180,  30, 150 ],
+    [ 240, 120, 210,  90 ]
+  ];
+
+  const lumR = [];
+  const lumG = [];
+  const lumB = [];
+  for (let i=0; i<256; i++) {
+    lumR[i] = i*0.299;
+    lumG[i] = i*0.587;
+    lumB[i] = i*0.114;
+  }
+  const imageData = ctx.getImageData(0, 0, width, height);
+
+  const imageDataLength = imageData.data.length;
+
+  // Greyscale luminance (sets r pixels to luminance of rgb)
+  for (let i = 0; i <= imageDataLength; i += 4) {
+    imageData.data[i] = Math.floor(lumR[imageData.data[i]] + lumG[imageData.data[i+1]] + lumB[imageData.data[i+2]]);
+  }
+
+  const w = imageData.width;
+  let newPixel, err;
+
+  for (let currentPixel = 0; currentPixel <= imageDataLength; currentPixel+=4) {
+
+    if (type ==="none") {
+      // No dithering
+      imageData.data[currentPixel] = imageData.data[currentPixel] < threshold ? 0 : 255;
+    } else if (type ==="bayer") {
+      // 4x4 Bayer ordered dithering algorithm
+      var x = currentPixel/4 % w;
+      var y = Math.floor(currentPixel/4 / w);
+      var map = Math.floor( (imageData.data[currentPixel] + bayerThresholdMap[x%4][y%4]) / 2 );
+      imageData.data[currentPixel] = (map < threshold) ? 0 : 255;
+    } else if (type ==="floydsteinberg") {
+      // Floyda€"Steinberg dithering algorithm
+      newPixel = imageData.data[currentPixel] < 129 ? 0 : 255;
+      err = Math.floor((imageData.data[currentPixel] - newPixel) / 16);
+      imageData.data[currentPixel] = newPixel;
+
+      imageData.data[currentPixel       + 4 ] += err*7;
+      imageData.data[currentPixel + 4*w - 4 ] += err*3;
+      imageData.data[currentPixel + 4*w     ] += err*5;
+      imageData.data[currentPixel + 4*w + 4 ] += err*1;
+    } else {
+      // Bill Atkinson's dithering algorithm
+      newPixel = imageData.data[currentPixel] < threshold ? 0 : 255;
+      err = Math.floor((imageData.data[currentPixel] - newPixel) / 8);
+      imageData.data[currentPixel] = newPixel;
+
+      imageData.data[currentPixel       + 4 ] += err;
+      imageData.data[currentPixel       + 8 ] += err;
+      imageData.data[currentPixel + 4*w - 4 ] += err;
+      imageData.data[currentPixel + 4*w     ] += err;
+      imageData.data[currentPixel + 4*w + 4 ] += err;
+      imageData.data[currentPixel + 8*w     ] += err;
+    }
+
+    // Set g and b pixels equal to r
+    imageData.data[currentPixel + 1] = imageData.data[currentPixel + 2] = imageData.data[currentPixel];
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+}
+
+function canvas2bytes(canvas, type='bw') {
+  const ctx = canvas.getContext("2d");
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+  const arr = [];
+  let buffer = [];
+
+  for (let x = canvas.width - 1; x >= 0; x--) {
+    for (let y = 0; y < canvas.height; y++) {
+      const index = (canvas.width * 4 * y) + x * 4;
+      if (type !== 'bwr') {
+        buffer.push(imageData.data[index] > 0 && imageData.data[index+1] > 0 && imageData.data[index+2] > 0 ? 1 : 0);
+      } else {
+        buffer.push(imageData.data[index] > 0 && imageData.data[index+1] === 0 && imageData.data[index+2] === 0 ? 1 : 0);
+      }
+
+      if (buffer.length === 8) {
+        arr.push(parseInt(buffer.join(''), 2));
+        buffer = [];
+      }
+    }
+  }
+  return arr;
+}
+
+function getColorDistance(rgba1, rgba2) {
+  const [r1, b1, g1] = rgba1;
+  const [r2, b2, g2] = rgba2;
+
+  const rm = (r1 + r2 ) / 2;
+
+  const r = r1 - r2;
+  const g = g1 - g2;
+  const b = b1 - b2;
+
+  return Math.sqrt((2 + rm / 256) * r * r + 4 * g * g + (2 + (255 - rm) / 256) * b * b);
+}
+
+function getNearColor(pixel, palette) {
+  let minDistance = 255 * 255 * 3 + 1;
+  let paletteIndex = 0;
+
+  for (let i = 0; i < palette.length; i++) {
+    const targetColor = palette[i];
+    const distance = getColorDistance(pixel, targetColor);
+    if (distance < minDistance) {
+      minDistance = distance;
+      paletteIndex = i;
+    }
+  }
+
+  return palette[paletteIndex];
+}
+
+
+function getNearColorV2(color, palette) {
+  let minDistanceSquared = 255*255 + 255*255 + 255*255 + 1;
+
+  let bestIndex = 0;
+  for (let i = 0; i < palette.length; i++) {
+      let rdiff = (color[0] & 0xff) - (palette[i][0] & 0xff);
+      let gdiff = (color[1] & 0xff) - (palette[i][1] & 0xff);
+      let bdiff = (color[2] & 0xff) - (palette[i][2] & 0xff);
+      let distanceSquared = rdiff*rdiff + gdiff*gdiff + bdiff*bdiff;
+      if (distanceSquared < minDistanceSquared) {
+          minDistanceSquared = distanceSquared;
+          bestIndex = i;
+      }
+  }
+  return palette[bestIndex];
+
+}
+
+
+function updatePixel(imageData, index, color) {
+  imageData[index] = color[0];
+  imageData[index+1] = color[1];
+  imageData[index+2] = color[2];
+  imageData[index+3] = color[3];
+}
+
+function getColorErr(color1, color2, rate) {
+  const res = [];
+  for (let i = 0; i < 3; i++) {
+    res.push(Math.floor((color1[i] - color2[i]) / rate));
+  }
+  return res;
+}
+
+function updatePixelErr(imageData, index, err, rate) {
+  imageData[index] += err[0] * rate;
+  imageData[index+1] += err[1] * rate;
+  imageData[index+2] += err[2] * rate;
+}
+
+function ditheringCanvasByPalette(canvas, palette, type) {
+  palette = palette || bwrPalette;
+
+  const ctx = canvas.getContext('2d');
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const w = imageData.width;
+
+  for (let currentPixel = 0; currentPixel <= imageData.data.length; currentPixel+=4) {
+    const newColor = getNearColorV2(imageData.data.slice(currentPixel, currentPixel+4), palette);
+
+    if (type === "bwr_floydsteinberg") {
+      const err = getColorErr(imageData.data.slice(currentPixel, currentPixel+4), newColor, 16);
+
+      updatePixel(imageData.data, currentPixel, newColor);
+      updatePixelErr(imageData.data, currentPixel +4, err, 7);
+      updatePixelErr(imageData.data, currentPixel + 4*w - 4, err, 3);
+      updatePixelErr(imageData.data, currentPixel + 4*w, err, 5);
+      updatePixelErr(imageData.data, currentPixel + 4*w + 4, err, 1);
+    } else {
+      const err = getColorErr(imageData.data.slice(currentPixel, currentPixel+4), newColor, 8);
+
+      updatePixel(imageData.data, currentPixel, newColor);
+      updatePixelErr(imageData.data, currentPixel +4, err, 1);
+      updatePixelErr(imageData.data, currentPixel +8, err, 1);
+      updatePixelErr(imageData.data, currentPixel +4 * w - 4, err, 1);
+      updatePixelErr(imageData.data, currentPixel +4 * w, err, 1);
+      updatePixelErr(imageData.data, currentPixel +4 * w + 4, err, 1);
+      updatePixelErr(imageData.data, currentPixel +8 * w, err, 1);
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+	</script>
+<script>
+
+function hexToBytes(hex) {
+  for (var bytes = [], c = 0; c < hex.length; c += 2)
+    bytes.push(parseInt(hex.substr(c, 2), 16));
+  return new Uint8Array(bytes);
+}
+
+function bytesToHex(data) {
+  return new Uint8Array(data).reduce(
+    function (memo, i) {
+      return memo + ("0" + i.toString(16)).slice(-2);
+    }, "");
+}
+
+function intToHex(intIn, bytes=4) {
+    return intIn.toString(16).padStart(bytes * 2, '0');
+}
+	</script>
+
+    <script data-ad-client="ca-pub-5414095334113187" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+    <script>var _hmt = _hmt || [];(function() {var hm = document.createElement("script");hm.src = "https://hm.baidu.com/hm.js?7331184a3c570641dee9ef87b68c54be";var s = document.getElementsByTagName("script")[0]; s.parentNode.insertBefore(hm, s);})();</script>
+
+</head>
+
+<body>
+<header class="topbar">
+	<div class="tb-brand">
+		<div class="logo">B4</div>
+		<div>
+			<h1>BLOZI 4.2</h1>
+			<p>三色电子纸控制台 · <span id="pagestamp" title="页面版本。如果和设备上刚改的对不上，说明浏览器用的是缓存的旧页面：Ctrl+Shift+R 强制刷新">v7 · 2026-12-06</span></p>
+		</div>
+	</div>
+	<div class="tb-conn">
+		<div class="conn">
+			<div class="pill" id="connpill" data-state="off">未连接</div>
+			<div class="conn-btns">
+				<button id="connectbutton" onclick="preConnect()">连接设备</button>
+				<button class="ghost sm" onclick="reConnect()" title="断开后重连同一台设备">重连</button>
+				<label class="scanall" title="默认只列出广播名以 WZBZ_ 开头的设备，并复用上次选中的那台；勾上则不过滤、每次点「连接设备」都弹完整选择器（换设备就用它）">
+					<input type="checkbox" id="scan-all" data-remember="scanAll"> 全部
+				</label>
+			</div>
+		</div>
+	</div>
+	<div class="tb-meta">
+		<span class="meta-chip"><b>SSD1683</b> 400 × 300</span>
+		<span class="meta-chip"><b>黑白红</b> 三色</span>
+		<span class="meta-chip"><b>ABI 15</b> 协议</span>
+		<span class="meta-chip"><b>BLE</b> OTA / SWS</span>
+	</div>
+</header>
+
+<div class="shell">
+	<!-- ==================== 左栏：功能导航 ==================== -->
+	<aside class="side">
+		<div class="side-title">工作台 <span>WORKSPACE</span></div>
+		<nav class="nav">
+			<div class="nav-label">日常操作</div>
+			<button class="navitem active" data-tab="time" onclick="showTab('time')">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+					<circle cx="12" cy="12" r="8.5"></circle>
+					<path d="M12 7.5V12l3 2"></path>
+				</svg>
+				<span><b>时间</b><i>对时 / 走时校准</i></span>
+			</button>
+			<button class="navitem" data-tab="image" onclick="showTab('image')">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+					<rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+					<circle cx="8.5" cy="9.5" r="1.6"></circle>
+					<path d="M4 17l4.5-4.5 3.5 3.5L15 12l5 5"></path>
+				</svg>
+				<span><b>传图</b><i>图片 / 画布 / 刷新</i></span>
+			</button>
+			<div class="nav-label">屏幕内容</div>
+			<button class="navitem" data-tab="timetable" onclick="showTab('timetable')">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+					<rect x="3" y="4.5" width="18" height="15.5" rx="2.5"></rect>
+					<path d="M3 9.5h18M8.5 4.5v-2M15.5 4.5v-2"></path>
+					<path d="M7 13h3M14 13h3M7 16.5h3M14 16.5h3"></path>
+				</svg>
+				<span><b>课程表</b><i>7 天 × 8 节 / 下发</i></span>
+			</button>
+			<div class="nav-label">固件维护</div>
+			<button class="navitem" data-tab="ota" onclick="showTab('ota')">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+					<rect x="7" y="7" width="10" height="10" rx="2"></rect>
+					<path d="M10 3.5v2M14 3.5v2M10 18.5v2M14 18.5v2M3.5 10h2M3.5 14h2M18.5 10h2M18.5 14h2"></path>
+				</svg>
+				<span><b>固件升级</b><i>BLE OTA 高速</i></span>
+			</button>
+			<button class="navitem" data-tab="sws" onclick="showTab('sws')">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+					<rect x="6" y="9" width="12" height="11" rx="2"></rect>
+					<path d="M9 9V5.5h6V9M12 5.5V2.5"></path>
+					<path d="M9.5 13.5h5M9.5 16.5h5"></path>
+				</svg>
+				<span><b>串口烧录</b><i>SWS 救砖 / 独立串口</i></span>
+			</button>
+		</nav>
+
+		<div class="side-foot">
+			<a class="back" href="wzfmw42.html">← 返回下载介绍页</a>
+		</div>
+	</aside>
+
+	<!-- ==================== 中栏：当前功能 ==================== -->
+	<main class="main">
+		<div id="status"></div>
+		<div class="quickbar" id="quick-card">
+			<div class="qb-label"><b>快捷操作</b><span>连上设备后随时可用</span></div>
+			<div class="qb-actions">
+				<button data-conn onclick="syncTime()" disabled>对时 <em>0xDD</em></button>
+				<button data-conn onclick="readStatus()" disabled>读状态 <em>0x0B</em></button>
+				<button data-conn onclick="readVersion()" disabled>读版本 <em>0xFE</em></button>
+				<button data-conn onclick="repaint()" disabled>重绘 <em>0xE2</em></button>
+			</div>
+		</div>
+
+		<!-- 界面切换：最常用，固定在顶部，不随标签页切换（串口/说明页用不上，隐藏） -->
+		<div class="card" id="scene-card">
+			<div class="card-head">
+				<h2>界面切换</h2>
+				<span class="hintline">0xE1 &lt;scene&gt;</span>
+			</div>
+			<div class="scenes">
+				<button data-conn onclick="setScene(0)" disabled title="MAC / 固件版本 / 电压 / 电量 / 温度"><b>0</b><span>设备信息</span></button>
+				<button data-conn onclick="setScene(1)" disabled title="时钟：数码8 大数字 + 公历星期 + 农历温度 + 底部三列倒计"><b>1</b><span>时钟</span></button>
+				<button data-conn onclick="setScene(2)" disabled><b>2</b><span>月历</span></button>
+				<button data-conn onclick="setScene(3)" disabled title="课程表：整页由网页渲染，今天那一列转红字"><b>3</b><span>课程表</span></button>
+				<button data-conn onclick="setScene(4)" disabled><b>4</b><span>倒计时</span></button>
+				<button data-conn onclick="setScene(5)" disabled title="图片页（默认交流群二维码）；传图后会一直保持这张图"><b>5</b><span>图片 / 加群</span></button>
+			</div>
+			<div class="toolbar" style="margin-top:10px">
+				<button class="secondary" style="flex:1 1 auto" data-conn onclick="repaint()" disabled>重绘当前页 0xE2</button>
+				<button class="secondary" style="flex:1 1 auto" data-conn onclick="restoreScene()" disabled>恢复上次场景</button>
+				<span id="last-scene-label" class="hintline"></span>
+			</div>
+			<div class="toolbar wkpick" style="margin-top:8px">
+				<span class="hintline">万年历每周起始</span>
+				<select id="cal-week-start" data-conn onchange="setWeekStart(this.value === '1')" disabled>
+					<option value="0">星期一</option>
+					<option value="1">星期日</option>
+				</select>
+				<span id="cal-week-hint" class="hintline"></span>
+			</div>
+			<details class="hint">
+				<summary></summary>
+				<div>切页走三色整刷（约 30 秒）；时钟页每分钟黑面局刷（约 1.7 秒），每小时整刷一次。场景 0..4 会被记住。</div>
+			</details>
+		</div>
+
+		<!-- ---------- 传图 ---------- -->
+		<section class="panel" data-panel="image">
+		<header class="page-head">
+			<div class="ph-text"><h1>图片与画布</h1><p>导入图片或直接绘制，再以流式方式传送到面板</p></div>
+			<div class="ph-chips"><span>0x05</span><span>0x07</span><span>0x08</span></div>
+		</header>
+			<div class="group-head"><span>01</span><b>画布</b><i>导入 / 抖动 / 手绘</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>图片与画布</h2>
+					<span class="hintline">导入或直接绘制</span>
+				</div>
+				<div class="toolbar">
+					<input type="file" id="image_file" onchange="update_image()" accept=".png,.jpg,.bmp,.webp,.gif">
+				</div>
+				<div class="toolbar" style="margin-top:10px">
+					<label>抖动
+						<select id="dithering" data-remember="dithering" onchange="convert_dithering()">
+							<optgroup label="黑白红三色">
+								<option value="bwr_Atkinson" selected>黑白红 Atkinson</option>
+								<option value="bwr_floydsteinberg">黑白红 Floyd-Steinberg</option>
+							</optgroup>
+							<optgroup label="黑白">
+								<option value="Atkinson">黑白 Atkinson</option>
+								<option value="floydsteinberg">黑白 Floyd-Steinberg</option>
+								<option value="bayer">黑白 Bayer</option>
+								<option value="none">黑白二值化</option>
+							</optgroup>
+						</select>
+					</label>
+					<label>阈值
+						<input type="number" id="threshold" value="125" min="0" max="255" data-remember="threshold" style="width:64px">
+					</label>
+					<button class="ghost sm" onclick="reload_dither()">重新取模</button>
+				</div>
+				<div class="canvas-wrap">
+					<canvas id="canvas" width="400" height="300"></canvas>
+				</div>
+				<div class="toolbar" style="margin-top:12px">
+					<label>画笔
+						<select id="paint-color" data-remember="paintColor">
+							<option value="black">黑色</option>
+							<option value="red">红色</option>
+							<option value="white">白色（擦除）</option>
+						</select>
+					</label>
+					<label>笔刷
+						<input type="number" id="paint-size" value="3" min="1" max="20" data-remember="paintSize" style="width:56px">
+					</label>
+					<button class="ghost sm" onclick="clear_canvas()">清空画布</button>
+				</div>
+				<div class="legend">
+					<span><i class="color-dot" style="background:#000"></i>黑</span>
+					<span><i class="color-dot" style="background:#e02020"></i>红</span>
+					<span><i class="color-dot" style="background:#fff"></i>白</span>
+					<span>· 可用鼠标 / 手指直接在画布上绘制</span>
+				</div>
+			</div>
+
+			<div class="group-head"><span>02</span><b>下发与刷新</b><i>双平面流式传输</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>传送到屏幕</h2>
+					<span class="hintline">流式传输 · 243 B/包</span>
+				</div>
+				<button class="primary-lg" id="sendimgbutton" data-conn onclick="sendimg()" disabled>立即传图（流式）</button>
+				<div class="toolbar" style="margin-top:10px">
+					<button id="refreshbutton" data-conn onclick="refreshOnly()" disabled>只刷新 0x08</button>
+					<button id="statusbutton" data-conn onclick="readStatus()" disabled>读状态 0x0B</button>
+					<button id="versionbutton" data-conn onclick="readVersion()" disabled>读版本 0xFE</button>
+					<button class="secondary" id="selftestbutton" data-conn onclick="selftest()" disabled>全屏黑自检 0x0C</button>
+				</div>
+				<details class="hint">
+					<summary></summary>
+					<div>0x05 起流 → 0x06/0x07 分两遍传黑、红面 → 0x08 异步刷新。bit=0 为有色；日志收满 30000 字节才算传完，数据够但没刷出来就点「只刷新」。</div>
+				</details>
+			</div>
+		</section>
+
+		<!-- ---------- 时间 ---------- -->
+		<section class="panel" data-panel="time" hidden>
+		<header class="page-head">
+			<div class="ph-text"><h1>时间与倒计</h1><p>对时、走时校准、温度标定，以及 10 个自定节日的编排与显示位置</p></div>
+			<div class="ph-chips"><span>0xDD</span><span>0xE7</span><span>0xFB</span><span>0xE9</span></div>
+		</header>
+			<div class="group-head"><span>01</span><b>时间与走时</b><i>对时 · 漂移采样 · 两段校准</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>设备时间</h2>
+					<span class="hintline">0xDD 写入 / 0x0D 回读</span>
+				</div>
+				<div class="clockgrid">
+					<div class="clockbox"><span>本机</span><b id="localclock">--:--:--</b></div>
+					<div class="clockbox"><span>设备（读回）</span><b id="devclock">-- 未读取 --</b></div>
+				</div>
+				<div class="toolbar" style="margin-top:12px">
+					<label>时区偏移
+						<input type="number" id="hour-offset" value="0" min="-12" max="12" data-remember="hourOffset" style="width:64px">
+					</label>
+					<label title="只有手动点「对时 0xDD」时才生效；连接后自动对时从不重绘"><input type="checkbox" id="repaint-after-time" data-remember="repaintAfterTime"> 手动对时后重绘</label>
+					<label><input type="checkbox" id="auto-sync-time" data-remember="autoSync" checked> 连接后自动对时</label>
+				</div>
+				<div class="toolbar" style="margin-top:10px">
+					<button data-conn id="timebutton" onclick="syncTime()" disabled>对时 0xDD</button>
+					<button class="ghost" data-conn id="readtimebutton" onclick="readDeviceTime()" disabled>读时间 0x0D</button>
+				</div>
+				<details class="hint">
+					<summary></summary>
+					<div>0xDD 只改内存时间，日期真变了才会整刷。要强制整刷就勾「手动对时后重绘」，自动对时不补绘。unix 按本地墙钟存。</div>
+				</details>
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2>走时累加</h2>
+					<span class="hintline">0xE7 精确读时 · 对时前自动采样</span>
+				</div>
+				<div class="driftgrid">
+					<div class="clockbox"><span>自上次对时</span><b id="drift-span">--</b></div>
+					<div class="clockbox"><span>累计样本</span><b id="drift-count">0</b></div>
+					<div class="clockbox"><span>累计偏差</span><b id="drift-delta">+0.00 s</b></div>
+					<div class="clockbox"><span>平均漂移</span><b id="drift-ppm">--</b></div>
+				</div>
+				<div class="toolbar" style="margin-top:12px">
+					<button class="secondary" data-conn id="drift-sample" onclick="sampleDriftNow()" disabled>立即采样</button>
+					<button class="secondary" data-conn id="drift-apply" onclick="applyDriftAccum()" disabled>写入设备</button>
+					<button class="ghost" onclick="resetDriftAccum()">清零累计</button>
+				</div>
+				<div id="drift-note" class="hintline" style="margin-top:8px;">
+					还没有基线。连上设备后点「立即采样」，或者直接对时——对时前会自动采一次。
+				</div>
+				<details class="hint">
+					<summary></summary>
+					<div>对时前用 0xE7 采样，和上次偏差相减得新增误差，按跨度加权累计；跨度不足 10 分钟不采。OTA / 断电后先对时，未对时样本会跳过且不动基线。</div>
+				</details>
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2>走时校准</h2>
+					<span class="hintline">0xE6 · 分两段修正</span>
+				</div>
+				<div class="toolbar" style="flex-wrap:wrap; gap:8px;">
+					<button class="secondary" data-conn onclick="readTimeTrim()" disabled>读取当前值</button>
+					<span id="trim-now" class="hintline">未读取</span>
+				</div>
+
+				<!-- 只填「经过多久、差几秒」，ppm 由页面换算 -->
+				<div class="calbox">
+					<div class="calrow">
+						<span>经过</span>
+						<input type="number" id="cal-days" min="0" max="3650" step="1" value="7" oninput="calPreview()">
+						<span>天</span>
+						<input type="number" id="cal-hours" min="0" max="23" step="1" value="0" oninput="calPreview()">
+						<span>小时</span>
+					</div>
+					<div class="calrow">
+						<span>设备时间比实际</span>
+						<select id="cal-sign" onchange="calPreview()">
+							<option value="slow">慢</option>
+							<option value="fast">快</option>
+						</select>
+						<input type="number" id="cal-secs" min="0" step="0.1" value="5" oninput="calPreview()">
+						<span>秒</span>
+					</div>
+					<div id="cal-out" class="calout">换算中…</div>
+					<div class="toolbar" style="gap:8px;">
+						<button data-conn id="cal-apply" onclick="applyCalibrate()" disabled>换算并写入</button>
+						<button class="ghost" onclick="calUseDrift()" title="用「走时累加」那张卡片的跨度与累计偏差自动填">用累计样本填入</button>
+					</div>
+				</div>
+
+				<details class="hint">
+					<summary>高级：直接填 ppm</summary>
+					<div class="toolbar" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
+						<label>睡眠段 <input type="number" id="trim-sleep" min="-32767" max="32767" step="1" style="width:84px;"> ppm</label>
+						<button class="secondary" data-conn onclick="writeTimeTrim('sleep')" disabled>写入</button>
+						<label>醒着段 <input type="number" id="trim-awake" min="-500" max="500" step="1" style="width:74px;"> ppm</label>
+						<button class="secondary" data-conn onclick="writeTimeTrim('awake')" disabled>写入</button>
+					</div>
+				</details>
+				<details class="hint">
+					<summary></summary>
+					<div>填经过天数和快慢秒数，页面换算 ppm；|ppm|≤500 写醒着段，超出写睡眠段。跨度越长越准。</div>
+				</details>
+			</div>
+
+			<div class="group-head"><span>02</span><b>设备标定</b><i>室温 / 传感器偏移 · 断电保留</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>设备设置</h2>
+					<span class="hintline">0xFB · 断电保留</span>
+				</div>
+				<div class="toolbar" style="flex-wrap:wrap; gap:8px;">
+					<label>室温 <input type="number" id="cal-temp" step="0.1" min="-40" max="85" value="10.0"
+						data-remember="calTemp" style="width:72px;"> °C</label>
+					<button class="secondary" data-conn onclick="calibrateTemp()" disabled>用这个温度校准</button>
+				</div>
+				<div class="hintline" style="margin:6px 0 12px;">填温度计读数，固件算偏移（0xFB），约 ±1 °C。</div>
+				<div id="device-values" class="hintline" style="margin-top:10px;padding:8px;background:#f7f8fa;border-radius:6px;line-height:1.7;">
+					设备当前值：未读取。点下方按钮回读 0x0B。
+				</div>
+				<div class="toolbar" style="margin-top:6px;">
+					<button class="secondary" data-conn onclick="readStatus()" disabled>读取设备当前值 0x0B</button>
+					<button class="secondary" data-conn onclick="resendRememberedSettings()" disabled>按记住的值重新下发</button>
+				</div>
+				<div class="hintline" style="margin-top:6px;">换设备 / 清 flash / OTA 后点一次「重新下发」，补回记住的室温与节日（不重绘）。</div>
+			</div>
+
+			<div class="group-head"><span>03</span><b>自定节日</b><i>10 个每年重复的节日 + 6 个显示位置</i></div>
+			<!-- ---------- 自定节日 ---------- -->
+			<div class="card">
+				<div class="card-head">
+					<h2>自定节日</h2>
+					<span class="hintline">0xE9 · 10 个 · 断电保留</span>
+				</div>
+				<div class="evt-grid">
+					<div id="evt-list"></div>
+				</div>
+				<div class="toolbar" style="margin-top:12px; flex-wrap:wrap; gap:8px;">
+					<button data-conn id="evt-upload" onclick="evtUpload()" disabled>下发到设备</button>
+					<button class="secondary" data-conn id="evt-upload-slots" onclick="evtUpload(true)" disabled>只下发显示设置</button>
+					<button class="ghost" onclick="evtResetAll()">全部清空</button>
+					<span id="evt-state" class="hintline">尚未下发</span>
+				</div>
+				<div class="evt-head" style="margin-top:18px;">显示位置 <span>下拉选每个位置显示哪一个倒计</span></div>
+				<div class="evt-slots">
+					<label>时钟左 <select id="slot-0" class="evt-slot"></select></label>
+					<label>时钟中 <select id="slot-1" class="evt-slot"></select></label>
+					<label>时钟右 <select id="slot-2" class="evt-slot"></select></label>
+				</div>
+				<div class="evt-slots">
+					<label>倒计时大 <select id="slot-3" class="evt-slot"></select></label>
+					<label>倒计时小1 <select id="slot-4" class="evt-slot"></select></label>
+					<label>倒计时小2 <select id="slot-5" class="evt-slot"></select></label>
+				</div>
+				<details class="hint">
+					<summary></summary>
+					<div>10 个自定节日，每年重复，支持公历/农历；名字最多 5 字，位图下发，留空显示「重要」。小行超过 2 字自动省略「还有」，不截名字。6 个位置各自选高考 / 春节 / 自定节日。</div>
+				</details>
+			</div>
+		</section>
+
+		<!-- ---------- 课程表 ---------- -->
+		<section class="panel" data-panel="timetable" hidden>
+		<header class="page-head">
+			<div class="ph-text"><h1>课程表</h1><p>整页由浏览器渲染成位图下发，改课表不用改固件</p></div>
+			<div class="ph-chips"><span>0xE8</span><span>400 × 296</span></div>
+		</header>
+			<div class="group-head"><span>01</span><b>编排与预览</b><i>7 天 × 8 节 · 今天一列转红字</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>课程表</h2>
+					<span class="hintline">400 × 296 单色页 · 0xE8 下发</span>
+				</div>
+				<div class="tt-wrap">
+					<div class="tt-prev">
+						<canvas id="tt-canvas" width="400" height="296"></canvas>
+						<div class="cap">屏上实际效果（今天那一列的课程名显示为红色，由固件按星期几转换）</div>
+					</div>
+					<div class="tt-edit" id="tt-edit"></div>
+				</div>
+				<div class="toolbar" style="margin-top:14px; flex-wrap:wrap; gap:8px;">
+					<button data-conn id="tt-upload" onclick="ttUpload()" disabled>下发到设备</button>
+					<button class="secondary" data-conn onclick="ttApplyScene()" disabled>切到课程表页</button>
+					<button class="ghost" onclick="ttReset()">清空</button>
+					<span id="tt-state" class="hintline">尚未下发</span>
+				</div>
+				<details class="hint" open>
+					<summary></summary>
+					<div>浏览器渲染成 400×296 位图存闪存，改课表不用改固件；课程名最多 4 字。今天列由固件转红字；RLE 压缩后约 1 秒下发。</div>
+				</details>
+			</div>
+		</section>
+
+		<!-- ---------- OTA ---------- -->
+		<section class="panel" data-panel="ota" hidden>
+		<header class="page-head">
+			<div class="ph-text"><h1>固件升级</h1><p>通过 BLE 推送并校验新镜像，确认无误后再 APPLY</p></div>
+			<div class="ph-chips"><span>0x221F</span><span>240 B/包</span></div>
+		</header>
+			<div class="group-head"><span>01</span><b>镜像与传输</b><i>选择 .bin · 回读校验</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>固件升级（BLE OTA）</h2>
+					<span class="hintline">0x221F / 0x331F</span>
+				</div>
+				<div class="toolbar" style="margin-top:10px">
+					<input type="file" id="ota_file" accept=".bin" onchange="otaPickFile()">
+					<button class="sm" onclick="otaLoadBuilt()">读取 WZBZ.bin</button>
+				</div>
+				<div id="ota_info" class="ota-info" style="margin-top:10px">未选择固件</div>
+				<div class="toolbar" style="margin-top:10px">
+					<button id="ota_up_btn" data-conn onclick="otaUpload()" disabled>开始传输并校验</button>
+					<button class="sm" id="ota_query_btn" data-conn onclick="otaQuery()" disabled>读设备 OTA 状态</button>
+				</div>
+				<progress id="ota_prog" value="0" max="100"></progress>
+				<div id="ota_state" class="ota-state">待机</div>
+				<div class="divider"></div>
+				<button class="danger" id="ota_apply_btn" data-conn onclick="otaApply()" disabled>执行 APPLY（写入 0x0000 并重启）</button>
+				<p class="muted" style="margin-top:9px;line-height:1.65">只有回读校验通过才解锁 APPLY；APPLY 中途断电需 SWS 救砖。</p>
+				<details class="hint">
+					<summary></summary>
+					<div>0x01 START → 0x02 DATA（240 B/包）→ 0x03 回读校验 → 0x05 APPLY。校验通过才解锁；APPLY 期间别断电。</div>
+				</details>
+			</div>
+
+			<div class="group-head"><span>02</span><b>操作步骤</b><i>逐步确认，别跳步</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>升级流程</h2>
+					<span class="hintline">逐步确认，别跳步</span>
+				</div>
+				<div class="steps">
+					<div><span>1</span>确认设备已连接（左侧状态为「已连接 · 可操作」）。</div>
+					<div><span>2</span>选择 .bin 固件，信息框里应显示字节数与 CRC32；报「没有 TLNK 启动头」说明选错文件。</div>
+					<div><span>3</span>点「开始传输并校验」，进度到 100% 且日志出现「回读校验通过」才算成功。</div>
+					<div><span>4</span>确认供电稳定，再点「执行 APPLY」；设备重启后会断开，重新连接即运行新固件。</div>
+				</div>
+				<p class="muted" style="margin-top:12px;line-height:1.7">
+					传输中别关页面；失败可重传，不会破坏正在运行的镜像。升级页用局刷显示进度（每 8% 或 3 秒刷一次），画完「完成」页才发 APPLY。
+				</p>
+			</div>
+		</section>
+
+		<!-- ---------- 串口烧录（SWS 救砖） ---------- -->
+		<section class="panel" data-panel="sws" hidden>
+		<header class="page-head">
+			<div class="ph-text"><h1>串口烧录</h1><p>设备不再广播时，用 USB-TTL 单线直接写 Flash</p></div>
+			<div class="ph-chips"><span>Web Serial</span><span>0x000000</span></div>
+		</header>
+			<div class="group-head"><span>01</span><b>连接与镜像</b><i>独立串口 · 不受蓝牙影响</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>串口连接</h2>
+					<span class="hintline">Web Serial · TX-SWS 单向</span>
+				</div>
+				<div class="sws-port">
+					<button class="secondary" id="sws_port_btn" onclick="swsTogglePort()">打开串口</button>
+					<span class="pill" id="sws_pill" data-state="off">未连接</span>
+				</div>
+				<div class="toolbar" style="margin-top:11px">
+					<label>波特率
+						<select id="sws_baud" data-remember="swsBaud">
+							<option value="115200">115200</option>
+							<option value="230400">230400</option>
+							<option value="460800" selected>460800（推荐）</option>
+							<option value="921600">921600</option>
+							<option value="1500000">1500000</option>
+							<option value="2000000">2000000</option>
+						</select>
+					</label>
+					<label>激活窗口
+						<select id="sws_atime" data-remember="swsAtime" title="需大于广播间隔；三线接法时留出手动断/通 3V3 的时间">
+							<option value="0">0 ms</option>
+							<option value="100">100 ms</option>
+							<option value="1000">1 秒</option>
+							<option value="2000">2 秒</option>
+							<option value="3000" selected>3 秒</option>
+							<option value="4000">4 秒</option>
+							<option value="8000">8 秒</option>
+							<option value="16000">16 秒</option>
+						</select>
+					</label>
+				</div>
+				<p class="sws-note">独立串口与蓝牙互不影响，设备不广播也能烧；需电脑版 Chrome / Edge 的 Web Serial，打开后波特率不可改。</p>
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2>固件镜像</h2>
+					<span class="hintline">写到 0x000000</span>
+				</div>
+				<div class="toolbar">
+					<input type="file" id="sws_file" accept=".bin" onchange="swsPickFile()">
+					<button class="sm" onclick="swsLoadBuilt()">读取 WZBZ.bin</button>
+					<button class="ghost sm" onclick="swsUseOtaImage()" title="直接复用「固件升级」页已经载入的镜像">用 OTA 页的镜像</button>
+				</div>
+				<div id="sws_info" class="ota-info" style="margin-top:10px">尚未选择固件</div>
+				<p class="sws-note">
+					校验 <span class="k">0x08 = 4B 4E 4C 54</span>（TLNK 启动头）；镜像不得超过
+					<span class="k">0x40000</span> 字节，否则会覆盖 OTA 暂存区。CRC32 为 zlib 口径，可与编译输出对照。
+				</p>
+			</div>
+
+			<div class="group-head"><span>02</span><b>烧录</b><i>逐扇区擦写</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>烧录与维护</h2>
+					<span class="hintline">先激活 SWS，再逐扇区擦写</span>
+				</div>
+				<button class="primary-lg" id="sws_write_btn" onclick="swsWrite()" disabled>写入固件到 Flash（0x000000）</button>
+				<div class="toolbar" style="margin-top:10px">
+					<button id="sws_unlock_btn" onclick="swsUnlock()" disabled>解锁 Flash</button>
+					<button class="danger" id="sws_erase_btn" onclick="swsErase()" disabled style="width:auto">全片擦除</button>
+					<button id="sws_reset_btn" onclick="swsReset()" disabled>软复位 MCU</button>
+					<button id="sws_abort_btn" onclick="swsAbort()" disabled>中止</button>
+				</div>
+				<progress id="sws_prog" value="0" max="100"></progress>
+				<div id="sws_state" class="ota-state">待机</div>
+				<details class="hint">
+					<summary></summary>
+					<div>TX 单线按 0x80/0xFE 编码 bit，130 KB 约 30~90 秒；无回读通道，烧完软复位后用 0xFE 验版本。全片擦除会抹掉 MAC 与校准。</div>
+				</details>
+			</div>
+
+			<div class="group-head"><span>03</span><b>接线与步骤</b><i>仅用 TX 单线</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>接线与步骤</h2>
+					<span class="hintline">仅用 TX 单线</span>
+				</div>
+				<div class="pin-grid">
+					<div><b>USB-TTL TX → SWS</b><span>唯一数据线，单向</span></div>
+					<div><b>GND → GND</b><span>必须共地</span></div>
+					<div><b>DTR / RTS → NRST</b><span>可选，接了可自动复位</span></div>
+					<div><b>3V3 → VCC</b><span>或保留价签原电池</span></div>
+					<div><b>460800 baud</b><span>太高丢 bit，太低太慢</span></div>
+					<div><b>串口独占</b><span>别的工具先关掉</span></div>
+				</div>
+				<div class="steps" style="margin-top:14px">
+					<div><span>1</span>接好线，点「打开串口」并在系统弹窗里选对应的 USB-TTL。</div>
+					<div><span>2</span>选择 .bin 固件，确认字节数与 CRC32 正确。</div>
+					<div><span>3</span>点「写入固件到 Flash」；若 RTS 没接 NRST，在激活窗口内手动断/通一次 3V3。</div>
+					<div><span>4</span>进度到 100% 且日志出现「已发送软复位」后，回到蓝牙页读版本 0xFE。</div>
+				</div>
+				<div class="doc" style="margin-top:14px">
+					<section class="warnbox">
+						<b>注意</b>：「全片擦除」会抹掉 MAC、射频校准与设置；烧完需重新写 MAC、对时、校准温度。日常升级优先 BLE OTA。
+					</section>
+				</div>
+			</div>
+		</section>
+
+	</main>
+
+	<!-- ==================== 右栏：常驻日志 ==================== -->
+	<aside class="logside">
+		<div class="log-head">
+			<h2>运行日志</h2>
+			<span class="log-num" id="logcount">0</span>
+			<div class="log-tools">
+				<button class="ghost sm" onclick="copyLog()" title="复制全部日志">复制</button>
+				<button class="ghost sm" onclick="clearLog()" title="清空日志">清空</button>
+			</div>
+		</div>
+		<div class="log-filter">
+			<button class="chip active" data-filter="all" onclick="setLogFilter('all')">全部</button>
+			<button class="chip" data-filter="img" onclick="setLogFilter('img')">传图</button>
+			<button class="chip" data-filter="tt" onclick="setLogFilter('tt')">课程</button>
+			<button class="chip" data-filter="evt" onclick="setLogFilter('evt')">节日</button>
+			<button class="chip" data-filter="time" onclick="setLogFilter('time')">对时</button>
+			<button class="chip" data-filter="ota" onclick="setLogFilter('ota')">OTA</button>
+			<button class="chip" data-filter="flash" onclick="setLogFilter('flash')">烧录</button>
+			<button class="chip" data-filter="conn" onclick="setLogFilter('conn')">连接</button>
+		</div>
+		<div id="log"></div>
+		<div class="log-foot">
+			<label><input type="checkbox" id="autoscroll" data-remember="autoscroll" checked> 自动滚动</label>
+			<span>最近 300 条</span>
+		</div>
+	</aside>
+
+</div>
+
+	<script id="main-script">
+		let bleDevice, gattServer, epdService, epdCharacteristic;
+		let reconnectTrys = 0;
+
+		const SERVICE_UUID = '13187b10-eba9-a3ba-044e-83d3217d9a38';
+		const CHAR_UUID    = '4b646063-6264-f3a7-8941-e65356ea82fe';
+
+		// 每包数据字节数。固件 blc_att_setRxMtuSize(250) → 协商出 MTU 247，
+		// ATT 可用 244 字节，留 1 字节命令位 = 243。旧版固定 18 字节是把 MTU
+		// 当成默认的 23 来算，白白多发了 13 倍的包，这是"太慢"的主因之一。
+		// 如果实际协商不到这么大，writeValueWithResponse 会抛错，自动减半重试。
+		const CHUNK_MAX = 240;
+		const CHUNK_MIN = 19;
+		let chunkSize = CHUNK_MAX;
+
+		// 一包 243 字节正常只要几十毫秒。超过这个时间不是"包太大"，而是对端
+		// 没回 ATT 响应 —— 多半是固件在刷屏（老固件刷屏时主循环自旋 15~40 秒，
+		// 期间一个 ATT 响应都发不出来）。这时只能等：硬超时重发会在同一个
+		// GATT 队列上撞出 "operation already in progress"，把链路顶死。
+		// 所以这个值现在只用来打一条"还在等"的提示，不触发重试。
+		const WRITE_SLOW_MS = 3000;
+		const WRITE_RETRY = 3;
+
+		function sleep(ms) {
+			return new Promise(r => setTimeout(r, ms));
+		}
+
+		function withTimeout(promise, ms) {
+			return new Promise((resolve, reject) => {
+				let done = false;
+				const timer = setTimeout(() => {
+					if (done) return;
+					done = true;
+					reject(new Error('超时'));
+				}, ms);
+				promise.then(
+					v => { if (!done) { done = true; clearTimeout(timer); resolve(v); } },
+					e => { if (!done) { done = true; clearTimeout(timer); reject(e); } }
+				);
+			});
+		}
+
+		// 只有"长度/参数不合法"才是 MTU 变小，才需要降包重发。
+		function isMtuError(e) {
+			const t = ((e && e.message) || '').toLowerCase();
+			return t.includes('length') || t.includes('too long') ||
+				t.includes('invalid attribute') || t.includes('0x0d') ||
+				t.includes('not supported');
+		}
+
+		function isDisconnected(e) {
+			const t = ((e && e.message) || '').toLowerCase();
+			return !epdCharacteristic || t.includes('disconnect') || t.includes('not connected') ||
+				!!(bleDevice && bleDevice.gatt && !bleDevice.gatt.connected);
+		}
+
+		/* ===================== 标签页 ===================== */
+		const TABS = ['time', 'image', 'timetable', 'ota', 'sws'];
+		let currentTab = 'time';
+
+		function showTab(name) {
+			if (TABS.indexOf(name) < 0) name = 'time';
+			currentTab = name;
+			document.querySelectorAll('.navitem').forEach(b => {
+				b.classList.toggle('active', b.dataset.tab === name);
+			});
+			document.querySelectorAll('.panel').forEach(p => {
+				p.hidden = p.dataset.panel !== name;
+			});
+			// 顶部的场景卡在烧录页用不上，藏起来省空间
+			const hideTop = (name === 'sws');
+			const sc = document.getElementById('scene-card');
+			if (sc) sc.hidden = hideTop;
+			const qc = document.getElementById('quick-card');
+			if (qc) qc.hidden = hideTop;
+			try { localStorage.setItem('ble420_tab', name); } catch (e) { }
+			// 切页后回到顶部，免得停在上一页的滚动位置
+			window.scrollTo({ top: 0, behavior: 'smooth' });
+		}
+
+		/* ===================== 日志 ===================== */
+		const TAG_NAME = { img: '传图', tt: '课程', evt: '节日', time: '对时', ota: 'OTA', flash: '烧录', conn: '连接', sys: '系统' };
+		const LOG_MAX = 300;
+		let logEntries = [];
+		let logFilter = 'all';
+		let currentTag = 'sys';       // 当前动作所属功能，由命令自动推断
+
+		// 按命令推断日志归属，这样回读到的 0x0B/0x0D 也会落在正确的标签下
+		function tagFor(cmd) {
+			if (cmd >= 0x05 && cmd <= 0x0C) return 'img';
+			if (cmd === 0x0D || cmd === 0xDD || cmd === 0xE1 || cmd === 0xE2 ||
+			    cmd === 0xE4 || cmd === 0xE6 || cmd === 0xE7 || cmd === 0xEA ||
+			    cmd === 0xFB) return 'time';
+			if (cmd === 0xE8) return 'tt';
+			if (cmd === 0xE9) return 'evt';
+			return 'sys';
+		}
+
+		function addLog(logTXT, cls = '', tag = null) {
+			const t = new Date();
+			const time = ("0" + t.getHours()).slice(-2) + ":" +
+				("0" + t.getMinutes()).slice(-2) + ":" +
+				("0" + t.getSeconds()).slice(-2);
+			logEntries.push({ time, txt: logTXT, cls, tag: tag || currentTag });
+			if (logEntries.length > LOG_MAX) logEntries = logEntries.slice(-LOG_MAX);
+			renderLog();
+		}
+
+		function escHtml(s) {
+			return String(s).replace(/[&<>"']/g, c => ({
+				'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+			})[c]);
+		}
+
+		function renderLog() {
+			const dom = document.getElementById('log');
+			if (!dom) return;
+			const auto = document.getElementById('autoscroll');
+			const stick = !auto || auto.checked;
+
+			const rows = logFilter === 'all'
+				? logEntries
+				: logEntries.filter(e => e.tag === logFilter);
+
+			// 日志里会出现文件名、串口错误等外部文本，必须转义后再进 innerHTML
+			dom.innerHTML = rows.map(e =>
+				`<div class="ln"><span class="lt">${e.time}</span>`
+				+ `<span class="tag tag-${e.tag}">${TAG_NAME[e.tag] || '系统'}</span>`
+				+ `<span class="lx ${e.cls || ''}">${escHtml(e.txt)}</span></div>`
+			).join('');
+			if (stick) dom.scrollTop = dom.scrollHeight;
+
+			const num = document.getElementById('logcount');
+			if (num) num.textContent = rows.length;
+		}
+
+		function setLogFilter(f) {
+			logFilter = f;
+			document.querySelectorAll('.chip').forEach(c => {
+				c.classList.toggle('active', c.dataset.filter === f);
+			});
+			renderLog();
+		}
+
+		function clearLog() {
+			logEntries = [];
+			renderLog();
+		}
+
+		function copyLog() {
+			const rows = logFilter === 'all' ? logEntries : logEntries.filter(e => e.tag === logFilter);
+			const txt = rows.map(e => `${e.time} [${TAG_NAME[e.tag] || '系统'}] ${e.txt}`).join('\n');
+			const done = () => addLog(`已复制 ${rows.length} 条日志到剪贴板`, 'ok', 'sys');
+			if (navigator.clipboard && navigator.clipboard.writeText) {
+				navigator.clipboard.writeText(txt).then(done, () => fallbackCopy(txt, done));
+			} else {
+				fallbackCopy(txt, done);
+			}
+		}
+
+		// file:// 或非安全上下文里 navigator.clipboard 不可用，退回 textarea 方案
+		function fallbackCopy(txt, done) {
+			const ta = document.createElement('textarea');
+			ta.value = txt;
+			ta.style.position = 'fixed';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			try { document.execCommand('copy'); done(); }
+			catch (e) { addLog('复制失败，请手动选中日志复制', 'warn', 'sys'); }
+			document.body.removeChild(ta);
+		}
+
+		/* ===================== 状态条 ===================== */
+		let statusTimer = null;
+
+		// state: 'done' 绿色、'err' 红色，都不传就是进行中的蓝色
+		function setStatus(txt, state) {
+			const el = document.getElementById('status');
+			el.innerHTML = txt;
+			el.classList.add('on');
+			el.classList.toggle('done', state === 'done');
+			el.classList.toggle('err', state === 'err');
+			clearTimeout(statusTimer);
+			// 结束态看几秒就收起来，进行中的一直留着
+			if (state) {
+				statusTimer = setTimeout(() => el.classList.remove('on'),
+					state === 'err' ? 12000 : 6000);
+			}
+		}
+
+		function resetVariables() {
+			gattServer = null; epdService = null; epdCharacteristic = null;
+			// OTA 特征也必须一起丢掉：留着旧对象会让下一次写入打到一个已失效的
+			// GATT 句柄上（表现为"写入失败: GATT Server is disconnected"）。
+			otaChar = null; otaPend = null; otaVerified = false;
+		}
+
+		// 注意：这个函数不能叫 write()。内联事件处理器（onclick="..."）的作用域链是
+		// 元素 → form → document → window，而 document.write 优先于 window.write，
+		// 所以 onclick="write(0x0B)" 实际会执行 document.write(11)：整页被 document.open()
+		// 清空后只剩一个「11」，页面看着像"跳转"到 11，BLE 命令根本没发出去。
+
+		// ---- 0x0B 状态回读 ----
+		// 解析成对象：既能打日志，也给"等面板刷完"的轮询用（见 waitStreamRefresh）。
+		// 字段含义：
+		//   rx       自上次 0x05 起累计收到的 plane 字节数，一帧 = 30000
+		//   refreshes 真正刷完的次数（新固件在 BUSY 落下后才 +1）
+		//   state    0=空闲 1=待休眠 2=刷新中
+		//   ticks/blockMs 主循环健康度：圈数 / 单次最长阻塞毫秒
+		//   oct/interval  LL 有效包长 / 连接间隔（1.25ms 单位）
+		//   dle      上次 LL_LENGTH_REQ 结果（0xFF 未尝试）
+		//   rflags   bit0=上次刷新等 BUSY 超时, bit1=开始刷新时 BUSY 就没释放,
+		//            bit2=BUSY 从未拉高（0x20 没被接受）
+		//   busy     面板 BUSY 引脚当前电平（18..21 只有新固件才回）
+		//   preInit/postInit  刷新起点那次 EPD_init() 前后的 BUSY 电平
+		let statusWaiters = [];
+		let statusQuiet = false;   // 轮询期间的 0x0B 不写日志，免得刷屏
+		let lastStatus = null;
+
+		// 0x0F 的回执（0x8F）。主机必须等到它才能开始传第二个 plane：
+		// 固件只有一块 15KB 缓冲，黑面没落面板 RAM 之前红面就把缓冲占了。
+		// 只记「最近一次收到 0x8F 的时刻」就够，不用 waiter 列表：0x8F 是
+		// notify，往往比 0x0F 那个 writeValue 的 promise 还早落地，那时
+		// waiter 根本还没挂上，回执就被丢了 —— 于是 v1.2.0 被误判成
+		// 「老式整面缓冲」（实测 0x8F 21 ms 就回）。
+		let lastFlushAt = 0;
+
+		// 固件版本探针：空闲时发一条 0x0F，新固件（边收边写）会回 0x8F，
+		// 老固件（整面缓冲）不认识这条命令，什么都不回。
+		// 只用于日志和"0x0F 失败是否致命"的判断，不影响传图流程。
+		let fwStreamV2 = null;
+		// 发一条 0x0F，等它的 0x8F 回执。**按时间戳判，不挂 waiter**：
+		// 0x8F 是 notify，常常在 0x0F 的 writeValue promise 落地之前就到了，
+		// 那时 waiter 还没挂上、回执被丢掉，只能干等到超时。probeFwStream()
+		// 和传图的红面前同步都用这个。
+		async function flushPlane(ms) {
+			const t0 = Date.now();
+			if (!(await bleWrite(0x0F))) throw new Error('0x0F 没写出去');
+			const deadline = Date.now() + ms;
+			while (Date.now() < deadline) {
+				if (lastFlushAt >= t0) return true;
+				await sleep(30);
+			}
+			throw new Error('0x0F 落面超时（没有收到 0x8F）');
+		}
+
+		async function probeFwStream() {
+			// 这里踩过两次坑，都是「0x8F 回得比预期早」：
+			// ① 旧写法先挂 2.5 s 计时器再去等 0x0F 写落地。连上那一刻
+			//    readDeviceTime() 的 0xE7 和 autoSyncTime() 的 0xDD 已经排在
+			//    gattChain 前面，0x0F 被挤到计时器到期之后才发出去。
+			// ② 改成「写完再计时」后又反过来了：0x8F 是 notify，常常在
+			//    bleWrite(0x0F) 的 promise 落地之前就到了，那时计时器才刚挂上
+			//    （甚至还没挂），回执被丢掉 → 又要等满 3 s 判成老固件。
+			// 现在先让队列排空，再按 lastFlushAt 的时间戳判，不看挂没挂 waiter。
+			await sleep(1500);
+			let replied = false;
+			for (let attempt = 1; attempt <= 2 && !replied; attempt++) {
+				try { await flushPlane(3000); replied = true; }
+				catch (e) { await sleep(700); }
+			}
+			fwStreamV2 = replied;
+			if (replied)
+				addLog('固件：边收边写（0x0F 只是同步点，收不到也不影响传图）', 'ok', 'conn');
+			else
+				addLog('固件：老式整面缓冲（0x0F 必须成功，否则黑面会丢）— 建议升级固件', 'warn', 'conn');
+		}
+
+		function waitStatus(ms) {
+			return new Promise((resolve, reject) => {
+				let done = false;
+				const cb = st => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					resolve(st);
+				};
+				const timer = setTimeout(() => {
+					statusWaiters = statusWaiters.filter(w => w !== cb);
+					if (!done) { done = true; reject(new Error('状态回读超时')); }
+				}, ms);
+				statusWaiters.push(cb);
+			});
+		}
+
+		// 0x0B[34..42] (v4.2.21 / ABI 6 for 34..41, v4.2.22 / ABI 7 for [42]):
+		// the settings the TAG actually holds,
+		// not what this page last sent. Indices mirror tools/diag_layout.json -
+		// change both together. The VEB -> 'C formula mirrors Firmware/src/battery.c.
+		function renderDeviceValues(cfg) {
+			const el = document.getElementById('device-values');
+			if (!el) return;
+			if (!cfg) {
+				el.textContent = '设备当前值：这台固件没有设置快照（0x0B < 42 B，需 v4.2.21+ / ABI 6）。';
+				return;
+			}
+			// [41] bit5 (v4.2.32 / ABI 9) = the stored date is Gregorian.
+			// Older tags leave it 0, which is the correct lunar default.
+			const cal = (cfg.flags & 0x20) ? '公历' : '农历';
+			const birth = (cfg.birthMonth && cfg.birthDay)
+				? `${cal} ${cfg.birthMonth} 月 ${cfg.birthDay} 日` : '未设置';
+			const labels = ['宝贝生日', '高考', '纪念日', '开学'];
+			const target = `${labels[cfg.cdLabel] || '?'} ${2000 + cfg.cdYear}-`
+				+ `${String(cfg.cdMonth).padStart(2, '0')}-${String(cfg.cdDay).padStart(2, '0')}`;
+			const temp = cfg.tempC === null ? '温度 --' : `温度 ${cfg.tempC.toFixed(1)} °C`;
+			const pending = (cfg.flags & 0x04) ? ' · 注意：设置待写入 flash' : ' · 已落盘';
+			const boot = cfg.bootScene !== null && cfg.bootScene !== undefined
+				? ` · 开机场景 ${cfg.bootScene}（当前显示 ${cfg.displayScene}）` : '';
+			// [41] bit6 (v1.2.2 / ABI 14) = the 0xE9 name bitmaps in flash passed
+			// their CRC. 0 while slot 0 HAS a date means the deck is drawing the
+			// built-in 「重要」 instead of the uploaded name: the bitmap only
+			// exists in this browser, so the tag can never rebuild it and the
+			// only fix is to push 0xE9 again. bit0 tells "a name is expected"
+			// apart from "this tag never had one", which is also bit6 = 0.
+			const nameBad = (cfg.flags & 0x01) && !(cfg.flags & 0x40)
+				? ' · 名字位图失效（正在显示内置「重要」），请重新下发' : '';
+			el.textContent = `设备当前值：${temp}（VEB ${cfg.veb} mV） · 校准偏移 `
+				+ `${(cfg.offset / 10).toFixed(1)} °C · 重要日 ${birth} · 主目标 ${target}`
+				+ `${boot}${pending}${nameBad}`;
+		}
+
+		function handleStatusBytes(b) {
+			// All 0x0B offsets come from DIAG (generated from
+			// tools/diag_layout.json). Do not use literal indices here.
+			const st = {
+				scene: DIAG.u8(b, 'scene'), picReady: DIAG.u8(b, 'pic_ready'),
+				pending: DIAG.u8(b, 'pending'),
+				rx: DIAG.u16(b, 'rx_hi', 'rx_lo'),
+				refreshes: DIAG.u8(b, 'refreshes'), state: DIAG.u8(b, 'state'),
+				ticks: null, blockMs: null, oct: null, interval: null,
+				dle: null, dleTries: 0, rflags: 0,
+				busy: null, refreshing: null, preInit: null, postInit: null,
+				partMs: null, written: null, waitIdleTimeouts: 0,
+				ringHead: null, session: null, cfg: null
+			};
+			if (DIAG.has(b, 'block_lo')) {
+				st.ticks = DIAG.u16(b, 'ticks_hi', 'ticks_lo');
+				st.blockMs = DIAG.u16(b, 'block_hi', 'block_lo');
+			}
+			if (DIAG.has(b, 'interval_lo')) {
+				st.oct = DIAG.u8(b, 'octets');
+				st.interval = DIAG.u16(b, 'interval_hi', 'interval_lo');
+			}
+			if (DIAG.has(b, 'dle_tries')) {
+				st.dle = DIAG.u8(b, 'dle_status');
+				st.dleTries = DIAG.u8(b, 'dle_tries');
+			}
+			if (DIAG.has(b, 'refresh_flags')) st.rflags = DIAG.u8(b, 'refresh_flags');
+			if (DIAG.has(b, 'busy_post')) {
+				st.busy = DIAG.u8(b, 'busy_raw');
+				st.refreshing = DIAG.u8(b, 'refreshing');
+				const pre = DIAG.u8(b, 'busy_pre'), post = DIAG.u8(b, 'busy_post');
+				st.preInit = pre === 0xFF ? null : pre;
+				st.postInit = post === 0xFF ? null : post;
+			}
+			// Streaming diagnostics live in tools/diag_layout.json. Fields
+			// [25]/[26]/[27]/[31] are only read by ble_status.py; here we
+			// keep the plane-write / ring-head view used by the page.
+			if (DIAG.has(b, 'part_ms_lo')) st.partMs = DIAG.u16(b, 'part_ms_hi', 'part_ms_lo');
+			if (DIAG.has(b, 'ring_tail_lo')) {
+				const w = DIAG.u8(b, 'written');
+				st.written = w & 0x03;
+				st.waitIdleTimeouts = (w >> 4) & 0x0F;
+				st.ringHead = DIAG.u16(b, 'ring_head_hi', 'ring_head_lo');
+				st.session = DIAG.u8(b, 'session');
+			}
+			if (DIAG.has(b, 'cfg_flags')) {
+				const veb = DIAG.u16(b, 'temp_veb_hi', 'temp_veb_lo');
+				const rawOff = DIAG.u8(b, 'temp_offset');
+				const off = rawOff > 127 ? rawOff - 256 : rawOff;
+				const t10 = 100 + Math.trunc((595 - veb) * 96 / 10) + off;
+				st.cfg = {
+					offset: off,
+					birthMonth: DIAG.u8(b, 'birth_month'), birthDay: DIAG.u8(b, 'birth_day'),
+					cdLabel: DIAG.u8(b, 'cd_label'), cdYear: DIAG.u8(b, 'cd_year'),
+					cdMonth: DIAG.u8(b, 'cd_month'), cdDay: DIAG.u8(b, 'cd_day'),
+					flags: DIAG.u8(b, 'cfg_flags'), veb: veb,
+					displayScene: DIAG.u8(b, 'scene'),
+					// boot_scene only exists since v4.2.22 / ABI 7; a shorter
+					// reply still shows the rest of the snapshot.
+					bootScene: DIAG.u8(b, 'boot_scene', null),
+					tempC: (veb >= 300 && veb <= 1200) ? Math.max(-40, Math.min(85, t10 / 10)) : null
+				};
+			} else {
+				st.cfg = false;
+			}
+			renderDeviceValues(st.cfg);
+			lastStatus = st;
+
+			const ws = statusWaiters;
+			statusWaiters = [];
+			ws.forEach(w => w(st));
+
+			if (statusQuiet) { statusQuiet = false; return st; }
+
+			const sn = SCENE_NAMES[st.scene] ? `（${SCENE_NAMES[st.scene]}）` : '';
+			const stateTxt = st.state === 2 ? '刷新中' : st.state === 1 ? '待休眠' : '空闲';
+			let extra = '';
+			if (st.ticks !== null) extra += ` 主循环=${st.ticks}圈 最长阻塞=${st.blockMs}ms`;
+			if (st.oct !== null) {
+				extra += ` 链路=${st.oct}B/包 间隔=${(st.interval * 1.25).toFixed(2)}ms`
+					+ (st.oct <= 27 ? '（DLE 未生效，吞吐被分片限制）' : '');
+			}
+			if (st.dle !== null) {
+				extra += st.dle === 0xFF ? ' DLE=未尝试'
+					: st.dle === 0 ? ` DLE=${st.oct <= 27 ? '请求已发/对端只回27' : '已生效'}`
+					: ` DLE=错误${st.dle}`;
+			}
+			// 老固件没有第 18 字节，这里自然不显示；有就说明固件是"不阻塞刷屏"版
+			let warn = '';
+			if (st.rflags & 0x01) warn += '  ← 上次刷新等 BUSY 超时（面板没刷完）';
+			if (st.rflags & 0x02) warn += '  ← 开始刷新时 BUSY 未释放';
+			if (st.rflags & 0x04) warn += '  ← BUSY 从没拉高，面板没接受 0x20';
+			if (st.rflags & 0x08) warn += '  ← 环形缓冲溢出，主机数据被丢';
+			if (st.rflags & 0x10) warn += '  ← 页面整刷等 BUSY 超时';
+			if (st.rflags & 0x20) warn += '  ← 页面整刷 BUSY 从未拉高';
+			if (st.busy !== null) extra += ` BUSY=${st.busy} 刷新中=${st.refreshing}`;
+			if (st.partMs !== null) extra += ` 窗口刷新=${st.partMs === 0xFFFE ? '超时' : st.partMs + 'ms'}`;
+			if (st.written !== null) {
+				extra += ` 平面已写=${(st.written & 1) ? '0x24' : '--'}`
+					+ `${(st.written & 2) ? '+0x26' : ''} ring=${st.ringHead}/14800`
+					+ ` session=${st.session}`;
+				// bit4..7 是驱动 BWR_420_wait_idle() 的**累计**超时次数，0x05
+				// 不清零，开机后每次读状态都会带着历史值。当统计看，不当本次
+				// 故障报警 —— 以前挂个「←」箭头，读一次状态就红一次，纯误导。
+				if (st.waitIdleTimeouts) extra += ` wait_idle超时累计=${st.waitIdleTimeouts}`;
+			}
+			// init 前低、init 后高 = EPD_init() 把 RST 按住了（2026-11-06 修）
+			if (st.preInit === 0 && st.postInit === 1) {
+				warn += '  ← EPD_init() 把 BUSY 拉高了：RST 被按住，面板在复位里（旧固件）';
+			}
+			// [41] bit6：名字位图 CRC。0 且槽 0 有日期 = 底部读数正在画「重要」，
+			// 而位图只在浏览器里，标签自己修不回来 —— 这是「节日倒计又变回重要」
+			// 唯一能在主机侧提前看到的信号，必须显式报出来。
+			const nameLost = st.cfg && (st.cfg.flags & 0x01) && !(st.cfg.flags & 0x40);
+			if (nameLost) {
+				warn += '  ← 名字位图 CRC 失败：底部读数显示内置「重要」，点「下发到设备」重发 0xE9';
+			}
+			const evtStateEl = document.getElementById('evt-state');
+			if (nameLost && evtStateEl) {
+				evtStateEl.textContent = '设备里的名字位图已失效（底部显示「重要」），请点「下发到设备」重发';
+			}
+
+			// rx 是本次上电后累计送进面板的字节数（0x05 开新会话时清零）。
+			// rx = 0 表示这次根本没传过图（只是读一下状态），不能算「没传全」；
+			// 只有传了一半（0 < rx < 30000）而且已经停下来（没有待发数据、
+			// 也没有可用图片）才是真的缺数据。以前只看 rx < 30000，于是刚
+			// 开机读状态就报「数据没传全！」并整行标红。
+			const incomplete = st.rx > 0 && st.rx < 30000 && !st.pending && !st.picReady;
+			addLog(`⇐ 状态: scene=${st.scene}${sn} pic_ready=${st.picReady} pending=${st.pending} `
+				+ `累计已收 ${st.rx}/30000 字节 刷新次数=${st.refreshes} `
+				+ `state=${st.state}（${stateTxt}）${extra}`
+				+ (incomplete ? '  ← 数据没传全！' : '') + warn,
+				(incomplete || st.rflags || nameLost) ? 'err' : 'down', 'img');
+			return st;
+		}
+
+		// 发一条 0x0B 并等回包；quiet=true 时不写日志（给轮询用）。
+		async function readStatusOnce(ms, quiet) {
+			const p = waitStatus(ms || 20000);
+			statusQuiet = !!quiet;
+			let ok = false;
+			try { ok = await bleWrite(0x0B); } catch (e) { ok = false; }
+			if (!ok) {
+				// 这一笔没发出去：把等待者挂个空 catch，别留一个没人处理的 rejection
+				p.catch(() => { });
+				statusQuiet = false;
+				throw new Error('0x0B 写入失败');
+			}
+			return p;
+		}
+
+		// 等待"面板刷完"。
+		// 新固件把 0x20 之后等 BUSY 的活挪到主循环，用 state=2 表示"刷新中"，
+		// 所以这里边轮询边显示已等秒数，刷完（state != 2 且 pending = 0）立刻返回，
+		// 不再靠"固定等 25 秒"猜。老固件刷屏时主循环是死的，0x0B 根本回不来，
+		// 那就等它回——回来说明已经刷完了，效果一样。
+		async function waitStreamRefresh(label, maxSec) {
+			const limit = maxSec || 150;
+			const t0 = performance.now();
+			// 刷屏期间锁住所有按钮：这 20~40 秒里再发 0x05/0xE1 会把面板复位掉，
+			// 手上这张图直接报废。
+			repainting = true;
+			refreshConnUI();
+			try {
+				return await waitStreamRefreshLoop(label, limit, t0);
+			} finally {
+				repainting = false;
+				refreshConnUI();
+			}
+		}
+
+		async function waitStreamRefreshLoop(label, limit, t0) {
+			// 只等主循环跑几圈把 pending 接走（一圈 ~10 ms），别把"还没开始"
+			// 当成"已完成"；也不要等太久，否则会错过 state=2 这段可观测期。
+			await sleep(400);
+			while (true) {
+				const el = (performance.now() - t0) / 1000;
+				setStatus(`${label}：面板刷新中，已等 ${el.toFixed(0)} 秒…`);
+				let st = null;
+				try {
+					// 60 s：老固件刷屏时会阻塞 15~40 s，这段时间 0x0B 的写入
+					// 一直挂着，超时给短了只会白白重发。
+					st = await readStatusOnce(60000, true);
+				} catch (e) {
+					// 回读失败多半是固件阻塞中，继续等
+				}
+				if (st && st.state !== 2 && st.pending === 0) {
+					const cost = ((performance.now() - t0) / 1000).toFixed(1);
+					if (st.rflags & 0x01) {
+						addLog(`${label}：等了 ${cost}s 面板 BUSY 一直没落下（刷新超时），这次画面可能没变`, 'err', 'img');
+						setStatus(`${label}：刷新超时（面板没响应）`, 'err');
+					} else if (st.rflags & 0x04) {
+						addLog(`${label}：${cost}s 就"刷完"了 —— 三色屏不可能这么快，说明面板没接受 0x20。`
+							+ '先重发一次 0x08；还这样就在同一次连接里重新「立即传图」（会重发 0x05 初始化）', 'err', 'img');
+						setStatus(`${label}：面板没有真正开始刷新`, 'err');
+					} else {
+						addLog(`${label}：刷新完成，用时 ${cost}s（累计刷新 ${st.refreshes} 次）`, 'ok', 'img');
+						setStatus(`${label}：完成（${cost}s）`, 'done');
+					}
+					return st;
+				}
+				if (el > limit) {
+					addLog(`${label}：等了 ${el.toFixed(0)}s 仍未结束，先断开重连再试`, 'err', 'img');
+					setStatus(`${label}：刷新超时（${el.toFixed(0)}s）`, 'err');
+					return null;
+				}
+				await sleep(1500);
+			}
+		}
+
+		// ---- GATT 写队列 ----
+		// 同一个特征上不能有第二笔写挂着：一次 writeValueWithResponse 在固件
+		// 阻塞期间（老固件刷屏是主循环自旋 15~40 秒，实测最长阻塞 40150 ms）
+		// 迟迟不返回；这时如果按"4 秒超时就重试"再发一包，浏览器直接抛
+		// "GATT operation already in progress"，之后每一笔写都撞在这上面，
+		// 只能断开重连——正是这一串日志的来历。
+		//
+		// 所以所有写入串成一条链：超时只是"这次等太久了"的提示，绝不放弃那一笔，
+		// 下一条必须等它真正落地才发。链路自己断了也只让这一笔失败，链不断。
+		let gattChain = Promise.resolve();
+
+		function gattWrite(buf, hardMs, chr) {
+			const target = chr || epdCharacteristic;
+			const run = gattChain.then(() => {
+				if (!target) throw new Error('未连接');
+				return target.writeValueWithResponse(buf);
+			});
+			gattChain = run.catch(() => { });   // 一次失败不能把链子打断
+			return hardMs ? withTimeout(run, hardMs) : run;
+		}
+
+		// "卡住"类错误不是致命错误：前一笔还没落地，等它一会儿再发即可。
+		function isBusyError(e) {
+			const t = ((e && e.message) || '').toLowerCase();
+			return t.includes('in progress') || t.includes('already') || t.includes('busy');
+		}
+
+		// Windows 的兜底错误。长写（> MTU-3，例如 0xE9 03 的 198 字节名字位图）
+		// 走的是 prepare/execute：中间有一个包没被应答，或者链路正好在换连接
+		// 间隔，就会抛 "GATT Error Unknown" / "operation failed for unknown
+		// reason"，而且 ATT 事务要等满 30 s 才报错 —— 一次下发里出现这种空档，
+		// 后面的写会全部跟着失败。0xE9 的 02/03/05 都是幂等写（03 还带偏移），
+		// 重发一次不会写坏，所以按可重试处理。
+		function isTransientGatt(e) {
+			const t = ((e && e.message) || '').toLowerCase();
+			return t.includes('unknown') || t.includes('timeout') ||
+			       t.includes('timed out') || t.includes('network');
+		}
+
+		async function bleWrite(cmd, data) {
+			if (!epdCharacteristic) {
+				addLog('蓝牙未连接', 'err', currentTag);
+				return false;
+			}
+			currentTag = tagFor(cmd);
+			const payload = [cmd];
+			if (data) {
+				for (const b of data) payload.push(b & 0xff);
+			}
+			for (let attempt = 1; attempt <= 3; attempt++) {
+				try {
+					// 90 秒硬上限：老固件刷屏一次能阻塞 40 秒，命令挂在后面是正常的，
+					// 给太短会把"正在刷屏"误判成"链路坏了"。
+					await gattWrite(Uint8Array.from(payload), 90000);
+					return true;
+				} catch (e) {
+					const msg = (e && e.message) || String(e);
+					if (isDisconnected(e)) {
+						addLog('写入失败: ' + msg + ' —— 连接已断，请重新连接', 'err', currentTag);
+						return false;
+					}
+					if (isBusyError(e) && attempt < 3) {
+						// 上一笔还挂在队列里：等它落地，再发一次
+						await sleep(400 * attempt);
+						continue;
+					}
+					if (isTransientGatt(e) && attempt < 3) {
+						addLog(`写入没落地（${msg}），重发 ${attempt}/2 …`, 'warn', currentTag);
+						await sleep(700 * attempt);
+						continue;
+					}
+					addLog('写入失败: ' + msg, 'err', currentTag);
+					return false;
+				}
+			}
+			return false;
+		}
+
+		// 流式写一个 plane 的全部数据：0x06 选 plane，然后 0x07 分块转发
+		async function streamPlane(planeCmd, dataBytes, label) {
+			if (!(await bleWrite(0x06, [planeCmd]))) return false;
+			const total = dataBytes.length;
+			let i = 0;
+			let lastMark = 0;
+			const t0 = performance.now();
+			while (i < total) {
+				const n = Math.min(chunkSize, total - i);
+				const payload = new Uint8Array(n + 1);
+				payload[0] = 0x07;
+				payload.set(dataBytes.subarray(i, i + n), 1);
+
+				let ok = false, halve = false, err = '';
+				for (let attempt = 1; attempt <= WRITE_RETRY && !ok; attempt++) {
+					// 慢写入预警：只提示一次，不打断。固件在刷屏时数据包会排在
+					// 后面等，这是正常现象，硬超时重试反而会把 GATT 队列顶死。
+					const slow = setTimeout(() => {
+						addLog(`${label} 第 ${i}/${total} 字节还在等（固件可能在刷屏），继续等…`, 'warn', 'img');
+					}, WRITE_SLOW_MS);
+					try {
+						await gattWrite(payload, 90000);
+						ok = true;
+					} catch (e) {
+						err = (e && e.message) || String(e);
+						if (isDisconnected(e)) {
+							addLog(`写入失败: ${err} —— 连接已断，请重新连接后重传`, 'err', 'img');
+							return false;
+						}
+						if (isMtuError(e)) { halve = true; break; }
+						if (attempt < WRITE_RETRY) {
+							addLog(`${label} 卡在第 ${i}/${total} 字节（${err}），重试 ${attempt}/${WRITE_RETRY - 1}…`, 'warn', 'img');
+							await sleep(500 * attempt);
+						}
+					} finally {
+						clearTimeout(slow);
+					}
+				}
+
+				if (!ok) {
+					// 真正的 MTU 不够：降包重发同一块
+					if (halve && chunkSize > CHUNK_MIN) {
+						chunkSize = Math.max(CHUNK_MIN, Math.floor(chunkSize / 2));
+						addLog(`包太大，降到 ${chunkSize} 字节/包重试`, 'warn', 'img');
+						continue;
+					}
+					addLog(`写入失败（第 ${i}/${total} 字节，共试 ${WRITE_RETRY} 次）: ${err}`, 'err', 'img');
+					addLog('若提示 "already in progress"，说明上一笔还卡在浏览器队列里：点左侧「重连」再传一次即可', 'err', 'img');
+					return false;
+				}
+
+				i += n;
+				// 每 1 KB 更新一次进度：卡住时最后一条进度就是卡住的位置
+				if (i - lastMark >= 1024 || i === total) {
+					lastMark = i;
+					const el = (performance.now() - t0) / 1000;
+					const rate = el > 0 ? (i / el / 1024).toFixed(1) : '0.0';
+					setStatus(`${label}: ${i}/${total} 字节 (${(i * 100 / total).toFixed(0)}%) · ${rate} KB/s`);
+				}
+			}
+			const el = (performance.now() - t0) / 1000;
+			addLog(`${label} 传完 ${total}B，用时 ${el.toFixed(1)}s（${(total / el / 1024).toFixed(1)} KB/s）`, 'ok', 'img');
+			return true;
+		}
+
+		// 针对 SSD1683 400×300 三色屏的取模（行优先，不旋转）。
+		// 位约定（对齐 Waveshare epd4in2b_V2，即 SSD1683）：
+		//   黑 plane (0x24): bit=0 = 黑，bit=1 = 白（不取反）
+		//   红 plane (0x26): bit=0 = 红，bit=1 = 无红（不取反）
+		// 固件流式接口直接转发，故上位机按上述约定发送。
+		// 返回 {bytes, hasColor}：hasColor=false 表示整个 plane 都是"无色"，
+		// 这时不必发 15000 字节，改用 0x0A 让固件自己填充。
+		function canvas2bytes420(canvas, type) {
+			const ctx = canvas.getContext('2d');
+			const w = canvas.width, h = canvas.height;
+			const imageData = ctx.getImageData(0, 0, w, h);
+			const bytes = new Uint8Array(Math.ceil(w * h / 8));
+			let acc = 0, bit = 0, idx = 0, hasColor = false;
+			for (let y = 0; y < h; y++) {
+				for (let x = 0; x < w; x++) {
+					const i = (y * w + x) * 4;
+					const r = imageData.data[i], g = imageData.data[i + 1], b = imageData.data[i + 2];
+					let val;
+					if (type === 'black') {
+						// 黑(近黑)像素 -> 0，否则 1
+						val = (r < 128 && g < 128 && b < 128) ? 0 : 1;
+					} else {
+						// 红像素 -> 0，否则 1
+						val = (r > 128 && g < 128 && b < 128) ? 0 : 1;
+					}
+					if (val === 0) hasColor = true;
+					acc = (acc << 1) | val;
+					bit++;
+					if (bit === 8) {
+						bytes[idx++] = acc;
+						acc = 0; bit = 0;
+					}
+				}
+			}
+			if (bit > 0) bytes[idx++] = acc << (8 - bit);
+			return { bytes: bytes.subarray(0, idx), hasColor: hasColor };
+		}
+
+		async function sendimg() {
+			const canvas = document.getElementById('canvas');
+			const startTime = Date.now();
+
+			// 画布已经是二值/三色图了，不要再抖一次（会对已量化的图二次量化，
+			// 边缘会长出脏点）。需要换抖动方式时点"重新取模"。
+			const black = canvas2bytes420(canvas, 'black');
+			const red = canvas2bytes420(canvas, 'red');
+
+			addLog(`开始流式传图：黑 ${black.bytes.length}B`
+				+ (red.hasColor ? ` + 红 ${red.bytes.length}B` : ' + 红(空，固件填充)'), 'ok', 'img');
+			addLog(`每包 ${chunkSize} 字节（协商 MTU 247）`, 'ok', 'img');
+
+			// 0x05 开始流式
+			if (!(await bleWrite(0x05))) return;
+			addLog('0x05 流式初始化完成', 'ok', 'img');
+
+			// 黑 plane
+			addLog('正在传输黑 plane (0x24)...', 'up', 'img');
+			if (!(await streamPlane(0x24, black.bytes, '黑 plane'))) return;
+
+			// 红 plane：没有红色像素时让固件填 0xFF，省下 15000 字节。
+			// 新固件是「边收边写面板」：黑面每个 243 字节的包到了就直接进面板
+			// RAM，不需要缓冲区腾挪，所以 0x0F 现在只是一个同步点（回 0x8F = 
+			// 前面那些字节都进面板了）。收不到回执也不再中断——数据已经在屏上，
+			// 继续传红面即可。老固件（不支持 0x0F）才必须靠它落面，那种固件在
+			// 连接时就被识别出来了，见 probeFwStream()。
+			if (red.hasColor) {
+				addLog('0x0F 同步（确认黑面已进面板 RAM）…', 'up', 'img');
+				try {
+					await flushPlane(10000);
+				} catch (e) {
+					addLog(`0x0F 没等到回执（${(e && e.message) || e}）。新固件不依赖它，继续传红面。`, 'warn', 'img');
+				}
+				addLog('正在传输红 plane (0x26)...', 'up', 'img');
+				if (!(await streamPlane(0x26, red.bytes, '红 plane'))) return;
+			} else {
+				if (!(await bleWrite(0x0A, [0x26, 0xFF]))) return;
+				addLog('红 plane 无红像素，已让固件填充 0xFF（省 15000 字节）', 'ok', 'img');
+			}
+
+			// 0x08 刷新：固件只置标志，0x22/0x20 在主循环里发。
+			// 新固件发完 0x20 就返回、由主循环轮询 BUSY（state=2），所以这期间
+			// BLE 一直是通的，可以边刷边问进度；老固件会在主循环里自旋到刷完，
+			// 那时 0x0B 要等刷完才回得来，效果一样是"回包即刷完"。
+			addLog('0x08 已请求刷新（固件在主循环执行，15~40 秒）...', 'ok', 'img');
+			if (!(await bleWrite(0x08))) return;
+			const st = await waitStreamRefresh('传图刷新');
+
+			const cost = ((Date.now() - startTime) / 1000).toFixed(1);
+			if (st && st.rx >= 30000) {
+				addLog(`传图流程结束，耗时 ${cost}s。数据完整（30000 字节），刷新次数 ${st.refreshes}`, 'ok', 'img');
+			} else {
+				addLog(`传图流程结束，耗时 ${cost}s。屏幕没变化就看上面那行「已收 xxxx 字节」`, 'ok', 'img');
+			}
+			setStatus(`传图流程完成，耗时 ${cost}s`, 'done');
+		}
+
+		// 只重发 0x08（不清屏、不重传数据），用于"数据已传完但没刷出来"的重试。
+		async function refreshOnly() {
+			if (!(await bleWrite(0x08))) return;
+			addLog('0x08 已重新请求刷新…', 'ok', 'img');
+			await waitStreamRefresh('重刷');
+		}
+
+		// 0x0C：固件自己把整屏刷成黑色，完全不经过上传数据。
+		// 屏变黑 ⇒ 面板/SPI/复位路径正常，问题在数据；屏无反应 ⇒ 面板根本没收到命令。
+		async function selftest() {
+			if (!confirm('把整屏刷成黑色（约 20 秒，可用来判断面板是否响应）？')) return;
+			addLog('0x0C 全屏黑自检已请求…', 'ok', 'img');
+			if (!(await bleWrite(0x0C))) return;
+			await waitStreamRefresh('全屏黑自检');
+		}
+
+		// ---- 对时 / 界面切换 ----
+		// v4.2.38 / ABI 12 renumbered the scenes and dropped the day page:
+		//   0 device info | 1 CLOCK | 2 month calendar | 3 date
+		//   4 countdown   | 5 picture / 交流群 QR | 6 OTA
+		// 1 = the clock: a B/W page with 7-segment "digital 8" HH:MM (TWO
+		// ROUND colon dots, no ghost underlay), row 1 = date + weekday /
+		// 电量 NN% + battery icon, row 2 = lunar + ganzhi + zodiac (+ solar
+		// term) / 温度 NN°C, and a 高考倒计 / 重要日倒计 / 春节倒计 deck.
+		// Repainted every minute by the MCU SSD1683 waveform (~1.7 s), with
+		// ONE OTP full refresh per hour.
+		const SCENE_NAMES = ['设备信息', '时钟', '月历', '课程表', '倒计时', '图片 / 加群', 'OTA'];
+		// tm_week 是 0..6（0=周日）；两个网页以前都传 1..7，周日的 7 会让固件
+		// 的星期条索引越界。tools/diag_layout.json 记录同一约定。
+		const WEEK_CN = ['日', '一', '二', '三', '四', '五', '六'];
+		const pad2 = n => ('0' + n).slice(-2);
+		let repainting = false;
+
+		// 连接状态 / 刷新锁：所有带 data-conn 的按钮统一开关，
+		// 免得每加一个按钮就要在多处补 disabled。
+		function refreshConnUI() {
+			const ready = !!epdCharacteristic && !repainting;
+			document.querySelectorAll('[data-conn]').forEach(el => { el.disabled = !ready; });
+			// OTA 卡片有自己的门槛（要选固件、要过校验），交给 updateOtaButtons 收口，
+			// 否则 APPLY 会在连上的瞬间就被 data-conn 解锁。
+			if (typeof updateOtaButtons === 'function') updateOtaButtons();
+			// 左栏小圆点：未连接 / 已连接 / 正在整屏刷新
+			const pill = document.getElementById('connpill');
+			if (pill) {
+				const st = !epdCharacteristic ? 'off' : (repainting ? 'busy' : 'on');
+				pill.dataset.state = st;
+				pill.textContent = st === 'on' ? '已连接 · 可操作'
+					: st === 'busy' ? '刷新中，请稍候…' : '未连接';
+			}
+		}
+
+		// 固件把 unix 值当"本地墙钟"保存（与 index.html 同一约定），
+		// 所以往回读时间要用 Date 的 UTC 取值函数，取到的才是本地时间。
+		function localUnixSecs() {
+			const off = parseInt(document.getElementById('hour-offset').value) || 0;
+			return Math.floor(Date.now() / 1000) - new Date().getTimezoneOffset() * 60 + off * 3600;
+		}
+
+		function tickLocalClock() {
+			const t = new Date();
+			document.getElementById('localclock').textContent =
+				pad2(t.getHours()) + ':' + pad2(t.getMinutes()) + ':' + pad2(t.getSeconds());
+		}
+
+		async function readDeviceTime() {
+			await bleWrite(0x0D);
+		}
+
+		// 0xFE：版本 / 能力协商。老固件没有这条命令，不会回包，属正常。
+		async function readVersion() {
+			if (!(await bleWrite(0xFE))) return;
+			addLog('0xFE 读版本已发送，等待回包…', 'up', 'img');
+		}
+
+		// 0x0B 状态回读：单独一个函数，好让"命令发出去了"立刻可见。
+		// 只写了 bleWrite 就返回，靠 notify 里的 0x0B 分支打印结果。
+		async function readStatus() {
+			if (!(await bleWrite(0x0B))) return;
+			addLog('0x0B 读状态已发送，等待回包…', 'up', 'img');
+		}
+
+		/* ===================== 走时累加 / 校准 =====================
+		 * 对时（0xDD）会把误差抹平，所以「上次对时到现在」这段是唯一能测到漂移的窗口。
+		 * 每次对时前用 0xE7 读一次设备时间（unix + 秒内毫秒相位），和主机墙钟相减得到
+		 * 此刻偏差；再和上次采样的偏差相减，就是这段新增的误差，除以主机侧真实间隔 = ppm。
+		 * 多次样本按跨度加权累加，越采越准；写入设备后清零重来。
+		 */
+		const DRIFT_KEY = 'driftAcc';
+		const DRIFT_MIN_SPAN = 600;     // 秒。短于此的样本会被 1 s 量化 + BLE 往返延迟污染
+		const DRIFT_MAX_INST = 20000;   // ppm。单段超过它说明时间被整体搬过（重启/换设备），不是漂移
+
+		function hostWallSecs() {
+			const off = parseInt(document.getElementById('hour-offset').value) || 0;
+			return Date.now() / 1000 - new Date().getTimezoneOffset() * 60 + off * 3600;
+		}
+
+		function loadDrift() {
+			let o = null;
+			try { o = JSON.parse((window.BLZ && BLZ.get(DRIFT_KEY, '')) || 'null'); } catch (e) { o = null; }
+			if (!o || typeof o !== 'object') o = {};
+			o.t = +o.t || 0;              // 上次采样时刻（主机 ms），也是「本次间隔」的起点
+			o.devSec = +o.devSec || 0;
+			o.delta = +o.delta || 0;      // 上次采样时的偏差（秒，正 = 设备快）
+			o.cumDelta = +o.cumDelta || 0;
+			o.cumSpan = +o.cumSpan || 0;
+			o.n = +o.n || 0;
+			o.lastSync = +o.lastSync || 0;
+			o.unsynced = !!o.unsynced;   // 上次探测时设备开机后尚未对时
+			return o;
+		}
+
+		function saveDrift(o) {
+			try { if (window.BLZ) BLZ.set(DRIFT_KEY, JSON.stringify(o)); } catch (e) { }
+		}
+
+		function fmtDelta(v) { return (v >= 0 ? '+' : '') + v.toFixed(2) + ' s'; }
+
+		function fmtPpm(v, digits) {
+			if (!isFinite(v)) return '--';
+			return (v >= 0 ? '+' : '') + v.toFixed(digits === undefined ? 1 : digits) + ' ppm';
+		}
+
+		function fmtSpan(sec) {
+			if (!isFinite(sec) || sec <= 0) return '--';
+			const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+			if (d > 0) return `${d} 天 ${h} 时`;
+			if (h > 0) return `${h} 时 ${m} 分`;
+			return `${Math.max(1, m)} 分`;
+		}
+
+		// ---- 0xE7 精确读时：unix 秒 + 秒内毫秒相位 ----
+		let preciseWaiters = [];
+		let preciseT0 = 0;
+
+		function onPreciseTime(b) {
+			const unix = (((b[1] << 24) | (b[2] << 16) | (b[3] << 8) | b[4]) >>> 0);
+			// v1.0.0（原内部 v1.2.7）起 byte6 bit7 = 开机后还没对过 0xDD；ms 本身只有 0..999，
+			// 必须屏蔽高 6 位，否则 OTA 后没对时时相位会读成 256000 ms。
+			const unsynced = !!(b[6] & 0x80);
+			const ms = b[5] | ((b[6] & 0x03) << 8);
+			const t1 = Date.now();
+			// 通知有几十 ms 的排队延迟，用「发出前 / 收到后」的中点当主机时刻，
+			// 单程误差就从整段往返降到一半。
+			const res = { devSec: unix + ms / 1000, hostMs: (preciseT0 + t1) / 2,
+				rtt: t1 - preciseT0, unsynced: unsynced };
+			const w = preciseWaiters;
+			preciseWaiters = [];
+			w.forEach(fn => fn(res));
+		}
+
+		function waitPrecise(timeout) {
+			return new Promise((resolve, reject) => {
+				let done = false;
+				const fn = v => { done = true; resolve(v); };
+				preciseWaiters.push(fn);
+				setTimeout(() => {
+					if (done) return;
+					preciseWaiters = preciseWaiters.filter(x => x !== fn);
+					reject(new Error('设备没有回 0xE7（需 v4.2.44+）'));
+				}, timeout);
+			});
+		}
+
+		async function probeClock() {
+			if (!epdCharacteristic) return null;
+			const p = waitPrecise(2500);
+			preciseT0 = Date.now();
+			if (!(await bleWrite(0xE7))) { preciseWaiters = []; return null; }
+			try { return await p; } catch (e) {
+				addLog('精确读时失败：' + e.message, 'warn', 'time');
+				return null;
+			}
+		}
+
+		// ---- 采样 / 累加 ----
+		async function sampleDrift(opts) {
+			const quiet = !!(opts && opts.quiet);
+			const p = await probeClock();
+			if (!p) return null;
+			const st = loadDrift();
+			// OTA / 断电重启后设备从固件编译时间起跑。这段「偏差」只是编译时间
+			// 与真实时间的差，不是走时漂移；连基线都不能更新，否则下次对时后
+			// 的第一次采样会拿它当上一帧，整段样本全歪。
+			if (p.unsynced) {
+				st.unsynced = 1;
+				saveDrift(st);
+				renderDrift();
+				if (!quiet) {
+					addLog('走时采样：设备开机后还没对时（0xDD），此刻是固件编译时间，'
+						+ '不能当漂移样本；请先对时再采样', 'warn', 'time');
+				}
+				return { deltaNow: NaN, added: null, span: 0, unsynced: true };
+			}
+			st.unsynced = 0;
+			const deltaNow = p.devSec - p.hostMs / 1000;    // 此刻：设备 - 主机（正 = 快）
+			const prev = st.delta;
+			const span = st.t ? (p.hostMs - st.t) / 1000 : 0;
+			let added = null;
+			if (st.t && span >= DRIFT_MIN_SPAN) {
+				// 用「偏差的增量」而不是偏差本身：对时后基线归零，增量依然是对的。
+				const d = deltaNow - prev;
+				const inst = d / span * 1e6;
+				if (Math.abs(inst) > DRIFT_MAX_INST) {
+					// 设备重启后时间会跳回编译时间、换过设备、或者中间清过 flash，
+					// 这一段的「偏差增量」是被整体搬过去的，不是走时漂移，不能要。
+					addLog(`走时采样：本段 ${fmtPpm(inst)} 明显异常（设备重启 / 换过设备 / 清过 flash？），已丢弃`,
+						'warn', 'time');
+				} else {
+					added = d;
+					st.cumDelta += added;
+					st.cumSpan += span;
+					st.n += 1;
+				}
+			}
+			st.t = p.hostMs;
+			st.devSec = p.devSec;
+			st.delta = deltaNow;
+			if (!st.lastSync) st.lastSync = p.hostMs;
+			saveDrift(st);
+			renderDrift();
+			if (added !== null) {
+				addLog(`走时采样：间隔 ${fmtSpan(span)}，新增 ${fmtDelta(added)} → ${fmtPpm(added / span * 1e6)}；`
+					+ `累计 ${st.n} 次 / ${fmtSpan(st.cumSpan)} → ${fmtPpm(st.cumDelta / st.cumSpan * 1e6)}`,
+					'ok', 'time');
+			} else if (!quiet) {
+				addLog(`走时采样：此刻偏差 ${fmtDelta(deltaNow)}，但跨度不足 ${DRIFT_MIN_SPAN / 60} 分钟，`
+					+ `未计入统计（1 s 量化 + BLE 往返延迟会把它算成几百 ppm 的假值）`, 'warn', 'time');
+			}
+			return { deltaNow, added, span };
+		}
+
+		async function sampleDriftNow() { await sampleDrift(); }
+
+		// 对时把误差抹平了，基线必须跟着归零，否则下一段会重复计入同一份误差
+		function markSyncBaseline() {
+			const st = loadDrift();
+			st.t = Date.now();
+			st.devSec = hostWallSecs();
+			st.delta = 0;
+			st.lastSync = st.t;
+			st.unsynced = 0;
+			saveDrift(st);
+			renderDrift();
+		}
+
+		function resetDriftAccum() {
+			const st = loadDrift();
+			st.cumDelta = 0; st.cumSpan = 0; st.n = 0;
+			saveDrift(st);
+			renderDrift();
+			addLog('走时累计已清零（对时基线保留，继续累计下一段）', 'ok', 'time');
+		}
+
+		function renderDrift() {
+			const st = loadDrift();
+			const now = Date.now();
+			const el = id => document.getElementById(id);
+			const spanEl = el('drift-span'), cntEl = el('drift-count'),
+				dEl = el('drift-delta'), pEl = el('drift-ppm'), noteEl = el('drift-note');
+			if (!spanEl) return;
+			spanEl.textContent = st.lastSync ? fmtSpan((now - st.lastSync) / 1000) : '--';
+			cntEl.textContent = st.n ? `${st.n} 次` : '0';
+			dEl.textContent = fmtDelta(st.cumDelta);
+			dEl.className = Math.abs(st.cumDelta) >= 0.5 ? (st.cumDelta > 0 ? 'fast' : 'slow') : '';
+			const ppm = st.cumSpan > 0 ? st.cumDelta / st.cumSpan * 1e6 : NaN;
+			pEl.textContent = st.unsynced ? '--' : fmtPpm(ppm);
+			pEl.className = (!st.unsynced && isFinite(ppm) && Math.abs(ppm) >= 5)
+				? (ppm > 0 ? 'fast' : 'slow') : '';
+			if (!noteEl) return;
+			if (st.unsynced) {
+				noteEl.textContent = '设备开机后还没对时（0xDD），此刻读到的是固件编译时间；'
+					+ '采样已跳过，累计值暂不可信。先对时，再重新采样。';
+			} else if (!st.t) {
+				noteEl.textContent = '还没有基线。连上设备后点「立即采样」，或者直接对时——对时前会自动采一次。';
+			} else if (!st.n) {
+				noteEl.textContent = `已建基线，正在累计（${fmtSpan((now - st.t) / 1000)}）。`
+					+ `跨度满 ${DRIFT_MIN_SPAN / 60} 分钟才会记一次样本。`;
+			} else {
+				const perDay = Math.abs(ppm / 1e6 * 86400);
+				noteEl.textContent = `≈ 每天${ppm > 0 ? '快' : '慢'} ${perDay.toFixed(1)} s · `
+					+ `累计跨度 ${fmtSpan(st.cumSpan)}，跨度越大越准（30 分钟以上可到几十 ppm）`;
+			}
+		}
+
+		// ---- 0xE6 校准：读 20 B，写 4 B ----
+		let trimWaiters = [];
+		let trimLast = null;
+
+		function onTimeTrim(b) {
+			const s16 = (lo, hi) => (lo | (hi << 8)) << 16 >> 16;
+			const u16 = (lo, hi) => (lo | (hi << 8));
+			trimLast = {
+				sleep: s16(b[1], b[2]),
+				calib: u16(b[3], b[4]),
+				awake: s16(b[5], b[6]),
+				flags: b[7],
+				stored: b.length >= 20 ? s16(b[18], b[19]) : null
+			};
+			const el = document.getElementById('trim-now');
+			if (el) {
+				const perDay = v => v / 1e6 * 86400;
+				el.innerHTML = `睡眠段 <b>${fmtPpm(trimLast.sleep, 0)}</b>`
+					+ `（每天${perDay(trimLast.sleep) > 0 ? '慢' : '快'} ${Math.abs(perDay(trimLast.sleep)).toFixed(1)} s）`
+					+ ` · 醒着段 <b>${fmtPpm(trimLast.awake, 0)}</b>`
+					+ ` · calib ${trimLast.calib}`
+					+ (trimLast.stored !== null ? ` · flash ${fmtPpm(trimLast.stored, 0)}` : '');
+			}
+			const ss = document.getElementById('trim-sleep');
+			const aw = document.getElementById('trim-awake');
+			if (ss && !ss.value) ss.value = trimLast.sleep;
+			if (aw && !aw.value) aw.value = trimLast.awake;
+			calPreview();          // 把「改前 → 改后」补上
+			const w = trimWaiters;
+			trimWaiters = [];
+			w.forEach(fn => fn(trimLast));
+		}
+
+		function waitTrim(timeout = 4000) {
+			return new Promise((resolve, reject) => {
+				let done = false;
+				const fn = v => { done = true; resolve(v); };
+				trimWaiters.push(fn);
+				setTimeout(() => {
+					if (done) return;
+					trimWaiters = trimWaiters.filter(x => x !== fn);
+					reject(new Error('设备没有回 0xE6（固件需 v4.2.43+，面板正忙时会被延迟）'));
+				}, timeout);
+			});
+		}
+
+		async function trimRead() {
+			if (!epdCharacteristic) { addLog('蓝牙未连接', 'err', 'time'); return null; }
+			const p = waitTrim();
+			if (!(await bleWrite(0xE6))) { trimWaiters = []; return null; }
+			try { return await p; } catch (e) {
+				addLog('读 0xE6 失败：' + e.message, 'err', 'time');
+				return null;
+			}
+		}
+
+		async function readTimeTrim() {
+			if (await trimRead()) addLog('已读取 0xE6 走时校准', 'ok', 'time');
+		}
+
+		async function writeTimeTrim(which) {
+			const isSleep = which === 'sleep';
+			const limit = isSleep ? 32767 : 500;
+			const v = parseInt(document.getElementById(isSleep ? 'trim-sleep' : 'trim-awake').value, 10);
+			if (!isFinite(v)) { addLog('请先填一个 ppm 数字', 'warn', 'time'); return; }
+			if (Math.abs(v) > limit) {
+				addLog(`${isSleep ? '睡眠段' : '醒着段'}只能是 ±${limit} ppm`, 'err', 'time');
+				return;
+			}
+			if (!(await bleWrite(0xE6, [isSleep ? 0x01 : 0x04, v & 0xff, (v >> 8) & 0xff]))) return;
+			await sleep(150);
+			await readTimeTrim();          // flash 擦写由主循环延后，回读确认
+			addLog(`已写入${isSleep ? '睡眠段' : '醒着段'} ${fmtPpm(v, 0)}（掉电保存）`, 'ok', 'time');
+		}
+
+		// ---- 「几天 + 几秒」-> ppm ----
+		// ppm = 偏差秒数 / 经过秒数 * 1e6。符号约定和固件一致：正 = 表走快，
+		// 写进 0xE6 就是把表拨慢，所以 want = 当前 + ppm。
+		// 目标段自动判断：|ppm| <= 500 写醒着段（16M 晶振，是总误差的主要来源），
+		// 超出才写睡眠段（32k RC，范围 ±32767）。
+		function calSpan() {
+			const d = parseFloat(document.getElementById('cal-days').value) || 0;
+			const h = parseFloat(document.getElementById('cal-hours').value) || 0;
+			return d * 86400 + h * 3600;
+		}
+
+		function calPpm() {
+			const secs = parseFloat(document.getElementById('cal-secs').value) || 0;
+			const span = calSpan();
+			if (span < 3600) return null;                 // 少于 1 小时算不出有意义的值
+			const sign = document.getElementById('cal-sign').value === 'fast' ? 1 : -1;
+			return secs * sign / span * 1e6;
+		}
+
+		function calPreview() {
+			const el = document.getElementById('cal-out');
+			if (!el) return;
+			const span = calSpan();
+			const ppm = calPpm();
+			if (ppm === null) {
+				el.innerHTML = '经过时间至少填 1 小时 —— 太短的跨度换算出来的 ppm 没有意义。';
+				return;
+			}
+			if (Math.abs(ppm) > 20000) {
+				el.innerHTML = `换算 <b>${fmtPpm(ppm, 0)}</b> —— 太大了，先确认「天」和「秒」没填反。`;
+				return;
+			}
+			const field = Math.abs(ppm) <= 500 ? 'awake' : 'sleep';
+			const cur = trimLast ? (field === 'awake' ? trimLast.awake : trimLast.sleep) : null;
+			const want = cur === null ? null : Math.max(field === 'awake' ? -500 : -32767,
+				Math.min(field === 'awake' ? 500 : 32767, cur + Math.round(ppm)));
+			el.innerHTML = `经过 <b>${fmtSpan(span)}</b> → 换算 <b>${fmtPpm(ppm, 1)}</b>`
+				+ `（约每天${ppm > 0 ? '快' : '慢'} ${Math.abs(ppm / 1e6 * 86400).toFixed(2)} s）<br>`
+				+ `将写入 <b>${field === 'awake' ? '醒着段' : '睡眠段'}</b>`
+				+ (want === null ? '（先点「读取当前值」可看到改前 → 改后）'
+					: `：${fmtPpm(cur, 0)} → <b>${fmtPpm(want, 0)}</b>`);
+		}
+
+		function calUseDrift() {
+			const st = loadDrift();
+			if (!(st.cumSpan > 0)) {
+				addLog('还没有累计样本：先对几次时，或点「走时累加」里的「立即采样」', 'warn', 'time');
+				return;
+			}
+			const d = Math.floor(st.cumSpan / 86400);
+			document.getElementById('cal-days').value = d;
+			document.getElementById('cal-hours').value = Math.round(st.cumSpan % 86400 / 3600);
+			const secs = Math.abs(st.cumDelta);
+			document.getElementById('cal-secs').value = secs.toFixed(1);
+			document.getElementById('cal-sign').value = st.cumDelta >= 0 ? 'fast' : 'slow';
+			calPreview();
+			addLog(`已填入累计样本：${fmtSpan(st.cumSpan)}，偏差 ${fmtDelta(st.cumDelta)}`, 'ok', 'time');
+		}
+
+		async function applyCalibrate() {
+			const ppm = calPpm();
+			if (ppm === null) { addLog('经过时间至少填 1 小时', 'warn', 'time'); return; }
+			if (Math.abs(ppm) > 20000) { addLog(`算出的 ${Math.round(ppm)} ppm 太离谱，检查「天」和「秒」`, 'err', 'time'); return; }
+			const field = Math.abs(ppm) <= 500 ? 'awake' : 'sleep';
+			const limit = field === 'awake' ? 500 : 32767;
+			const cur = await trimRead();
+			if (!cur) return;
+			const curVal = field === 'awake' ? cur.awake : cur.sleep;
+			const want = Math.max(-limit, Math.min(limit, curVal + Math.round(ppm)));
+			const sub = field === 'awake' ? 0x04 : 0x01;
+			if (!(await bleWrite(0xE6, [sub, want & 0xff, (want >> 8) & 0xff]))) return;
+			await sleep(150);
+			await readTimeTrim();
+			calPreview();
+			addLog(`按「${fmtSpan(calSpan())} 差 ${document.getElementById('cal-secs').value} 秒」换算 `
+				+ `${fmtPpm(ppm, 1)}，写入${field === 'awake' ? '醒着段' : '睡眠段'}：`
+				+ `${fmtPpm(curVal, 0)} → ${fmtPpm(want, 0)}（掉电保存）`, 'ok', 'time');
+		}
+
+		// 把累加出来的平均漂移写进睡眠段，然后清零重来
+		async function applyDriftAccum() {
+			const st = loadDrift();
+			if (st.unsynced) {
+				addLog('设备开机后还没对时，累计样本可能混入了 OTA/重启造成的跳变；先对时再写入', 'err', 'time');
+				return;
+			}
+			if (!st.n || !(st.cumSpan > 0)) {
+				addLog(`还没有可用样本：至少需要 ${DRIFT_MIN_SPAN / 60} 分钟以上的一段间隔`, 'warn', 'time');
+				return;
+			}
+			const ppm = Math.round(st.cumDelta / st.cumSpan * 1e6);
+			if (Math.abs(ppm) > 5000) { addLog(`算出的 ${ppm} ppm 太离谱，先检查样本或清零重来`, 'err', 'time'); return; }
+			if (st.cumSpan < 3600) {
+				addLog(`注意：累计跨度只有 ${fmtSpan(st.cumSpan)}，写下去可能还会差几十 ppm；`
+					+ `再多累计几个小时会更稳`, 'warn', 'time');
+			}
+			const cur = await trimRead();
+			if (!cur) return;
+			// 和手填表单同一套判断：|ppm| <= 500 是晶振微调，写醒着段。
+			const field = Math.abs(ppm) <= 500 ? 'awake' : 'sleep';
+			const limit = field === 'awake' ? 500 : 32767;
+			const curVal = field === 'awake' ? cur.awake : cur.sleep;
+			const want = Math.max(-limit, Math.min(limit, curVal + ppm));
+			const sub = field === 'awake' ? 0x04 : 0x01;
+			if (!(await bleWrite(0xE6, [sub, want & 0xff, (want >> 8) & 0xff]))) return;
+			await sleep(150);
+			await readTimeTrim();
+			const nxt = loadDrift();
+			nxt.cumDelta = 0; nxt.cumSpan = 0; nxt.n = 0;
+			nxt.t = Date.now(); nxt.devSec = hostWallSecs(); nxt.delta = 0; nxt.lastSync = nxt.t;
+			saveDrift(nxt);
+			renderDrift();
+			addLog(`把累计 ${fmtPpm(ppm)} 写入${field === 'awake' ? '醒着段' : '睡眠段'}：`
+				+ `${fmtPpm(curVal, 0)} → ${fmtPpm(want, 0)}；累计已清零`, 'ok', 'time');
+		}
+
+		/* ===================== 课程表（scene 3） =====================
+		 * The page is rendered HERE, not on the MCU: 400x296 1-bit, then
+		 * uploaded with 0xE8 and stored in flash. The firmware only blits it and
+		 * recolours today's column red, so course names can be any Chinese text
+		 * and the layout can change without an OTA. Geometry below MUST match
+		 * the EPD_TT_* constants in epd.h - that is what the red column is
+		 * positioned against.
+		 *
+		 * Layout: 时间 | 周一 .. 周六  (no Sunday column - a timetable is a
+		 * weekday thing, and the space went to the time column instead).
+		 * 64 + 6 * 56 = 400.
+		 */
+		const TT_W = 400, TT_H = 296, TT_ROWS = 8;
+		const TT_COLS = 7;              // 0 = 时间, 1..6 = 周一..周六
+		const TT_TIME_W = 64, TT_COL_W = 56;
+		const TT_HDR_H = 36, TT_GRID_Y = 36, TT_ROW_H = 32;
+		const TT_MAX_CH = 4;            // 课程名最多 4 个汉字（一列 56 px 放得下）
+		const TT_LEN = 14800;          // 50 B/row * 296
+		const TT_KEY = 'timetable';
+		const TT_CHUNK = 240;          // 0xE8 header is 4 B, ATT value is 244
+		const TT_DAYS = ['时间', '周一', '周二', '周三', '周四', '周五', '周六'];
+		const TT_TIMES = ['08:00', '09:00', '10:10', '11:10', '14:00', '15:00', '16:10', '17:10'];
+		const TT_ERR = {
+			1: '长度不对（固件只接受 14800 B 整页）',
+			2: '数据不足（有分包没送到）',
+			3: 'CRC 校验失败，重传一次',
+			4: '顺序错误 / 没有先 START'
+		};
+
+		// 列几何：第 0 列是时间，其余等宽
+		function ttColX(c) { return c === 0 ? 0 : TT_TIME_W + (c - 1) * TT_COL_W; }
+		function ttColW(c) {
+			if (c === 0) return TT_TIME_W;
+			return (c === TT_COLS - 1) ? (TT_W - ttColX(c)) : TT_COL_W;
+		}
+
+		let ttData = null;
+
+		// 首次打开给一份示例课表：空表格看不出排版，也不知道该写多长。
+		// 「清空」按钮一键去掉，之后就是用户自己的内容。
+		function ttBlank() {
+			const d = {
+				days: TT_DAYS.slice(),
+				cells: Array.from({ length: TT_COLS }, () => new Array(TT_ROWS).fill(''))
+			};
+			TT_TIMES.forEach((t, r) => { d.cells[0][r] = t; });
+			const demo = {
+				1: { 0: '高等数学', 1: '高等数学', 3: '线性代数' },
+				2: { 1: '大学物理', 2: '大学英语', 5: '物理实验' },
+				3: { 0: '数据结构', 2: '离散数学', 4: '程序设计' },
+				4: { 1: '概率论', 3: '马原' },
+				5: { 0: '电路分析', 4: '体育' }
+			};
+			Object.keys(demo).forEach(c =>
+				Object.keys(demo[c]).forEach(r => { d.cells[+c][+r] = demo[c][r]; }));
+			return d;
+		}
+
+		function ttLoad() {
+			let o = null;
+			try { o = JSON.parse((window.BLZ && BLZ.get(TT_KEY, '')) || 'null'); } catch (e) { o = null; }
+			if (!o || !Array.isArray(o.days) || !Array.isArray(o.cells)) { ttData = ttBlank(); return; }
+			ttData = ttBlank();
+			for (let c = 0; c < TT_COLS; c++) {
+				// 时间列放宽到 6 个字符（08:00），课程名列硬限 4 个汉字
+				const lim = c === 0 ? 6 : TT_MAX_CH;
+				if (o.days[c]) ttData.days[c] = String(o.days[c]).slice(0, lim);
+				for (let r = 0; r < TT_ROWS; r++)
+					if (o.cells[c] && o.cells[c][r])
+						ttData.cells[c][r] = String(o.cells[c][r]).slice(0, lim);
+			}
+		}
+
+		function ttSave() {
+			try { if (window.BLZ) BLZ.set(TT_KEY, JSON.stringify(ttData)); } catch (e) { }
+		}
+
+		function ttBuildEditor() {
+			const host = document.getElementById('tt-edit');
+			if (!host) return;
+			const lim = c => c === 0 ? 6 : TT_MAX_CH;
+			let h = '<div class="tt-line tt-hd"><span></span>';
+			for (let c = 0; c < TT_COLS; c++)
+				h += `<input data-day="${c}" maxlength="${lim(c)}" value="${escHtml(ttData.days[c])}">`;
+			h += '</div>';
+			for (let r = 0; r < TT_ROWS; r++) {
+				h += `<div class="tt-line"><span>${r + 1}</span>`;
+				for (let c = 0; c < TT_COLS; c++)
+					h += `<input data-c="${c}" data-r="${r}" maxlength="${lim(c)}" value="${escHtml(ttData.cells[c][r])}">`;
+				h += '</div>';
+			}
+			host.innerHTML = h;
+			host.querySelectorAll('input').forEach(inp => {
+				inp.addEventListener('input', () => {
+					// maxlength 挡不住粘贴，这里再截一次
+					const c = inp.dataset.day !== undefined ? +inp.dataset.day : +inp.dataset.c;
+					const cap = c === 0 ? 6 : TT_MAX_CH;
+					if (inp.value.length > cap) inp.value = inp.value.slice(0, cap);
+					if (inp.dataset.day !== undefined) ttData.days[c] = inp.value;
+					else ttData.cells[c][+inp.dataset.r] = inp.value;
+					ttSave();
+					ttRender();
+				});
+				// Enter 跳到下一行同一列，连着录一整列更顺手
+				inp.addEventListener('keydown', ev => {
+					if (ev.key !== 'Enter') return;
+					ev.preventDefault();
+					const c = inp.dataset.c, r = inp.dataset.r;
+					if (r === undefined) return;
+					const next = host.querySelector(`input[data-c="${c}"][data-r="${+r + 1}"]`);
+					if (next) next.focus();
+				});
+			});
+		}
+
+		// 折行 + 自动缩字号：先按给定字号折，行数或宽度超了就降 1 px
+		function ttWrap(ctx, text, w) {
+			const out = [];
+			let cur = '';
+			for (const ch of text) {
+				if (ch === '\n') { out.push(cur); cur = ''; continue; }
+				const test = cur + ch;
+				if (cur && ctx.measureText(test).width > w) { out.push(cur); cur = ch; }
+				else cur = test;
+			}
+			if (cur) out.push(cur);
+			// 两行时尽量均分：5 个字折成「马克思主 / 义」很难看，重排成 3+2
+			if (out.length === 2 && out[0].length > out[1].length + 1) {
+				const chars = Array.from(text);
+				const half = Math.ceil(chars.length / 2);
+				const a = chars.slice(0, half).join('');
+				const b = chars.slice(half).join('');
+				if (ctx.measureText(a).width <= w + 2.5 && ctx.measureText(b).width <= w + 2.5) {
+					out[0] = a;
+					out[1] = b;
+				}
+			}
+			return out;
+		}
+
+		// 1-bit 小字要清晰，字体比阈值重要得多：雅黑笔画粗细均匀、无衬线，12 px 时
+		// 抗锯齿灰度大面积落在阈值附近，切完就粘连成一团；宋体横细竖粗 + 衬线结构
+		// 天然给笔画留了间隙。实测同格同阈值下宋体明显可读。数字相反 —— 宋体的
+		// 数字在小字号下过于纤弱，无衬线更利落，所以两族分开用。
+		const TT_FONT_CN = '"SimSun","Songti SC","STSong","Noto Serif CJK SC",serif';
+		const TT_FONT_NUM = 'Arial,"Helvetica Neue",Helvetica,sans-serif';
+
+		function ttFitText(ctx, text, x, y, w, h, px, align, maxLines, opt) {
+			maxLines = maxLines || 1;
+			opt = opt || {};
+			const family = opt.family || TT_FONT_CN;
+			const bold1 = !!opt.bold1;      // 横向多画 1 px（红字补偿墨水扩散）
+			text = String(text || '').trim();
+			if (!text) return;
+			let size = px, lines = null;
+			for (; size >= 9; size--) {
+				ctx.font = `${size}px ${family}`;
+				lines = ttWrap(ctx, text, w);
+				if (lines.length <= maxLines &&
+					lines.every(l => ctx.measureText(l).width <= w + 2.5)) break;
+			}
+			if (!lines || !lines.length) return;
+			const lh = Math.max(size + 1, Math.round(size * 1.12));
+			let ty = y + (h - lines.length * lh) / 2 + lh / 2;
+			lines.forEach(line => {
+				const tw = ctx.measureText(line).width;
+				let tx = x;
+				// bold1 会多画 1 px，居中时把它算进去，否则整行视觉右偏半格
+				if (align === 'center') tx = x + (w - tw - (bold1 ? 1 : 0)) / 2;
+				else if (align === 'right') tx = x + w - tw;
+				const px0 = Math.round(tx), py0 = Math.round(ty);
+				ctx.fillText(line, px0, py0);
+				// 红墨水在三色屏上扩散比黑色明显，12 px 小字会发虚；横向补 1 px
+				// 是最温和的"加粗一档" —— 只加宽不加高，横画不会上下粘连。
+				if (bold1) ctx.fillText(line, px0 + 1, py0);
+				ty += lh;
+			});
+		}
+
+		function ttRender() {
+			const cv = document.getElementById('tt-canvas');
+			if (!cv || !ttData) return;
+			const ctx = cv.getContext('2d');
+			// getDay() 0 = 周日；表格只有周一到周六，周日就没有红列
+			const wd = new Date().getDay();
+			const todayCol = wd === 0 ? -1 : wd;    // 1..6 == 周一..周六
+
+			ctx.fillStyle = '#fff';
+			ctx.fillRect(0, 0, TT_W, TT_H);
+			ctx.textBaseline = 'middle';
+
+			// 表头：黑底白字（整条通栏，和页面的黑色标题带一致）
+			ctx.fillStyle = '#000';
+			ctx.fillRect(0, 0, TT_W, TT_HDR_H - 1);
+			ctx.fillStyle = '#fff';
+			for (let c = 0; c < TT_COLS; c++)
+				ttFitText(ctx, ttData.days[c], ttColX(c) + 1, 0, ttColW(c) - 2, TT_HDR_H - 1, 15, 'center');
+			ctx.fillStyle = '#000';
+
+			// Grid: header rule, one rule under each period, one between columns.
+			// Drawn AFTER the header text so a 4-character label cannot sit on
+			// the line; the cells below get +2 px of padding for the same reason.
+			ctx.fillRect(0, TT_HDR_H - 1, TT_W, 1);
+			for (let r = 1; r <= TT_ROWS; r++) {
+				const y = TT_GRID_Y + r * TT_ROW_H - 1;
+				if (y < TT_H) ctx.fillRect(0, y, TT_W, 1);
+			}
+			for (let c = 1; c < TT_COLS; c++)
+				ctx.fillRect(ttColX(c) - 1, TT_HDR_H - 1, 1, TT_H - TT_HDR_H + 1);
+
+			// 内容：课程名最多 4 个汉字、水平居中；今天那一列用红色。固件把该列
+			// （y >= 网格顶）的像素从黑面搬到红面，所以屏上就是红字，不需要传
+			// 第二份位图。时间列永远黑色、永远无衬线。
+			for (let c = 0; c < TT_COLS; c++) {
+				const isTime = (c === 0);
+				const x0 = ttColX(c) + 3, w = ttColW(c) - 6;
+				const hot = (c === todayCol);
+				ctx.fillStyle = hot ? '#c8382f' : '#000';
+				for (let r = 0; r < TT_ROWS; r++) {
+					const txt = ttData.cells[c][r];
+					if (!txt) continue;
+					ttFitText(ctx, txt, x0, TT_GRID_Y + r * TT_ROW_H, w, TT_ROW_H - 2,
+						isTime ? 13 : 12, 'center', 1,
+						{ family: isTime ? TT_FONT_NUM : TT_FONT_CN, bold1: hot });
+				}
+			}
+		}
+
+		// 400x296 canvas -> 14800 B, in the ONE format epd_buffer already uses:
+		// OneBitDisplay's 8-rows-per-block layout, 1 = drawn (black or red),
+		// 0 = white. Byte index = (y>>3)*400 + (x>>3)*8 + (x&7), bit = 1<<(y&7).
+		//
+		// Why not the row-major 0x24 format the 0x05..0x08 stream uses: this page
+		// goes through bwr_send_planes() -> EPD_BWR_420_send_plane(), which
+		// transposes the OBD buffer into panel order. Feeding it row-major bytes
+		// would come out scrambled. Packing here means the firmware can just
+		// flash_read_page() straight into epd_buffer - no second 15 KB buffer.
+		function ttPack() {
+			const cv = document.getElementById('tt-canvas');
+			const img = cv.getContext('2d').getImageData(0, 0, TT_W, TT_H).data;
+			const buf = new Uint8Array(TT_LEN);
+			for (let y = 0; y < TT_H; y++) {
+				const blk = (y >> 3) * TT_W;
+				const bit = 1 << (y & 7);
+				for (let x = 0; x < TT_W; x++) {
+					const i = (y * TT_W + x) * 4;
+					// 亮度阈值。140 而不是 160：160 会把抗锯齿的浅灰边缘也算成墨，
+					// 12 px 汉字的相邻笔画因此粘连；140 只保留较实的部分，笔画之间
+					// 才留得住缝。再低（<120）细笔画就开始断裂了。
+					const lum = (img[i] * 299 + img[i + 1] * 587 + img[i + 2] * 114) / 1000;
+					if (lum < 140)
+						buf[blk + (x >> 3) * 8 + (x & 7)] |= bit;
+				}
+			}
+			return buf;
+		}
+
+		// PackBits (RLE). A timetable is mostly blank, so 14800 B compresses to
+		// ~3.2 KB - and on this link the byte count IS the transfer time (27-byte
+		// LL payload, so a 240 B write costs twelve LL packets). The firmware
+		// decodes straight into its flash page buffer; CRC stays over the raw
+		// 14800 B, so FINISH still verifies flash byte for byte.
+		//   control < 128 -> next (c+1) bytes are literal
+		//   control >= 128 -> next byte repeats (c-128+3) times
+		function ttRle(u8) {
+			const out = [];
+			const n = u8.length;
+			let i = 0;
+			while (i < n) {
+				let j = i;
+				while (j + 1 < n && u8[j + 1] === u8[i] && j - i < 129) j++;
+				const run = j - i + 1;
+				if (run >= 3) {
+					out.push(0x80 | (run - 3), u8[i]);
+					i = j + 1;
+					continue;
+				}
+				let k = i;
+				const lit = [];
+				while (k < n && lit.length < 128) {
+					if (k + 2 < n && u8[k] === u8[k + 1] && u8[k] === u8[k + 2]) break;
+					lit.push(u8[k]);
+					k++;
+				}
+				out.push(lit.length - 1);
+				for (let q = 0; q < lit.length; q++) out.push(lit[q]);
+				i = k;
+			}
+			return Uint8Array.from(out);
+		}
+
+		// Same nibble-table CRC32 as the firmware (poly 0xEDB88320).
+		const TT_CRC_NIB = [
+			0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC,
+			0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+			0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+			0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C
+		];
+
+		function ttCrc32(u8) {
+			let crc = 0xFFFFFFFF;
+			for (let i = 0; i < u8.length; i++) {
+				crc ^= u8[i];
+				crc = (crc >>> 4) ^ TT_CRC_NIB[crc & 0x0F];
+				crc = (crc >>> 4) ^ TT_CRC_NIB[crc & 0x0F];
+			}
+			return (crc ^ 0xFFFFFFFF) >>> 0;
+		}
+
+		let ttWaiters = [];
+
+		function onTtReply(b) {
+			const r = { sub: b[1], st: b[2], raw: b };
+			const w = ttWaiters;
+			ttWaiters = [];
+			w.forEach(fn => fn(r));
+		}
+
+		function waitTt(timeout) {
+			return new Promise((resolve, reject) => {
+				let done = false;
+				const fn = v => { done = true; resolve(v); };
+				ttWaiters.push(fn);
+				setTimeout(() => {
+					if (done) return;
+					ttWaiters = ttWaiters.filter(x => x !== fn);
+					reject(new Error('设备没有回 0xE8（固件需 v1.1.0 / ABI 13）'));
+				}, timeout || 6000);
+			});
+		}
+
+		async function ttUpload() {
+			const state = document.getElementById('tt-state');
+			const btn = document.getElementById('tt-upload');
+			const raw = ttPack();
+			const crc = ttCrc32(raw);
+			const bytes = ttRle(raw);
+			const wire = bytes.length;
+			const setState = t => { if (state) state.textContent = t; };
+
+			if (btn) btn.disabled = true;
+			try {
+				// START: erases 4 sectors (16 KB) and resets the page buffer.
+				// flags bit0 = the DATA stream is PackBits; len/crc are the RAW page.
+				let p = waitTt(8000);
+				if (!(await bleWrite(0xE8, [0x01, TT_LEN & 0xff, TT_LEN >> 8,
+						crc & 0xff, (crc >>> 8) & 0xff, (crc >>> 16) & 0xff, (crc >>> 24) & 0xff,
+						0x01]))) return;
+				let r = await p;
+				if (r.st !== 0) throw new Error(TT_ERR[r.st] || ('status ' + r.st));
+				addLog(`课程表 0xE8 开始：${TT_LEN} B → 压缩 ${wire} B`
+					+ `（${(100 * wire / TT_LEN).toFixed(0)}%，CRC 0x${crc.toString(16)}）`, 'up', 'tt');
+
+				const t0 = performance.now();
+				let sent = 0;
+				for (let off = 0; off < wire; off += TT_CHUNK) {
+					const part = bytes.subarray(off, Math.min(off + TT_CHUNK, wire));
+					const payload = new Uint8Array(3 + part.length);
+					payload[0] = 0x02;
+					payload[1] = off & 0xff;
+					payload[2] = (off >> 8) & 0xff;
+					payload.set(part, 3);
+					if (!(await bleWrite(0xE8, payload))) return;
+					sent += part.length;
+					if ((off / TT_CHUNK) % 4 === 0 || sent === wire)
+						setState(`传输中 ${sent}/${wire} B`);
+				}
+
+				p = waitTt(20000);   // FINISH re-reads the whole page from flash
+				if (!(await bleWrite(0xE8, [0x03]))) return;
+				r = await p;
+				if (r.st !== 0) throw new Error(TT_ERR[r.st] || ('status ' + r.st));
+
+				const el = (performance.now() - t0) / 1000;
+				setState(`已下发 ${(TT_LEN / 1024).toFixed(1)} KB（压缩 ${wire} B）· ${el.toFixed(1)} s`);
+				addLog(`课程表下发完成：${wire} B / ${Math.ceil(wire / TT_CHUNK)} 包，${el.toFixed(1)} s，`
+					+ `CRC 与 flash 回读均通过`, 'ok', 'tt');
+			} catch (e) {
+				setState('失败：' + (e.message || e));
+				addLog('课程表下发失败：' + (e.message || e), 'err', 'tt');
+			} finally {
+				if (btn) btn.disabled = false;
+			}
+		}
+
+		async function ttApplyScene() {
+			await setScene(3);
+		}
+
+		function ttReset() {
+			if (!confirm('清空所有课程名（表头的星期保留）？')) return;
+			for (let c = 0; c < TT_COLS; c++)
+				for (let r = 0; r < TT_ROWS; r++) ttData.cells[c][r] = '';
+			ttSave();
+			ttBuildEditor();
+			ttRender();
+			addLog('课程表已清空（还没下发，设备上仍是上一版）', 'warn', 'tt');
+		}
+
+		async function syncTime() {
+			// 对时前先采一次：这段（上次对时到现在）的误差只有此刻还在，
+			// 0xDD 一发下去就被抹平了。
+			await sampleDrift({ quiet: true });
+			const unix = localUnixSecs();
+			const d = new Date(unix * 1000);
+			const year = d.getUTCFullYear(), month = d.getUTCMonth() + 1,
+				day = d.getUTCDate(), week = d.getUTCDay();
+			const stamp = `${year}-${pad2(month)}-${pad2(day)} `
+				+ `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} 周${WEEK_CN[week]}`;
+			const payload = [
+				(unix >>> 24) & 0xff, (unix >>> 16) & 0xff, (unix >>> 8) & 0xff, unix & 0xff,
+				(year >> 8) & 0xff, year & 0xff, month, day, week
+			];
+			addLog(`对时 0xDD: ${stamp}`, 'up', 'time');
+			if (!(await bleWrite(0xDD, payload))) return;
+			markSyncBaseline();
+
+			if (!document.getElementById('repaint-after-time').checked) {
+				addLog('已对时（未勾选重绘，屏幕不会自动更新）', 'ok', 'time');
+				await readDeviceTime();
+				return;
+			}
+			if (!(await bleWrite(0xE2))) return;
+			await waitRepaint('对时后重绘');
+		}
+
+		// 连接成功后自动对时。设备没有 RTC，断电就回到固件编译时间，所以每次
+		// 连上都用主机时钟校准一次。
+		//
+		// 这里**不发 0xE2**：页面只显示日期，对时后如果日期真的变了，固件主循环
+		// 的 bwr_day_changed() 自己就会发现并整刷一次；日期没变则屏幕内容本来
+		// 就不用动。之前这里补 0xE2，导致每次连上都白刷 30 秒，而且跨天时
+		// 「日变自动刷」+「0xE2 强制刷」会连着刷两遍。
+		async function autoSyncTime() {
+			const box = document.getElementById('auto-sync-time');
+			if (box && !box.checked) return;
+			await sleep(600);            // 连接刚建立，首包别抢在参数更新前面
+			await sampleDrift({ quiet: true });
+			const unix = localUnixSecs();
+			const d = new Date(unix * 1000);
+			const year = d.getUTCFullYear(), month = d.getUTCMonth() + 1,
+				day = d.getUTCDate(), week = d.getUTCDay();
+			const payload = [
+				(unix >>> 24) & 0xff, (unix >>> 16) & 0xff, (unix >>> 8) & 0xff, unix & 0xff,
+				(year >> 8) & 0xff, year & 0xff, month, day, week
+			];
+			addLog(`自动对时 0xDD: ${year}-${pad2(month)}-${pad2(day)} `
+				+ `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())} 周${WEEK_CN[week]}`,
+				'up', 'time');
+			if (!(await bleWrite(0xDD, payload))) return;
+			markSyncBaseline();
+			addLog('已对时（不重绘：日期有变化时固件会自己刷一次）', 'ok', 'time');
+			await readDeviceTime();
+		}
+
+		async function setScene(n) {
+			addLog(`切界面 0xE1 0x0${n} → ${SCENE_NAMES[n]}`, 'up', 'time');
+			if (!(await bleWrite(0xE1, [n]))) return;
+			// Remember the choice but never replay it on connect: that would
+			// force a full 30 s refresh every time the page is opened.
+			// 0..4 are the scenes the firmware persists; 5 / 6 are not.
+			if (window.BLZ && n <= 4) {
+				BLZ.set('scene', '0' + n);
+				BLZ.set('sceneName', SCENE_NAMES[n]);
+				updateLastSceneLabel();
+			}
+			// Scene 1 (clock) enters with one OTP 0xF7 full refresh (~30 s) to
+			// clear ghosting before the short MCU waveform takes over; the
+			// later per-minute 1.7 s updates need no host action at all.
+			await waitRepaint(`切到「${SCENE_NAMES[n]}」`, n === 1 ? 34 : 22);
+	}
+
+		function updateLastSceneLabel() {
+			const el = document.getElementById('last-scene-label');
+			if (!el || !window.BLZ) return;
+			const s = BLZ.get('scene', '');
+			const dev = BLZ.get('deviceName', '');
+			el.textContent = (s ? `上次场景：${BLZ.get('sceneName', '')} (e1${s})` : '尚未记录场景')
+				+ (dev ? ` · 设备：${dev}` : '');
+		}
+
+		async function restoreScene() {
+			if (!window.BLZ) return;
+			const s = BLZ.get('scene', '');
+			if (!s) { addLog('还没有记录过场景，先点一个界面按钮', 'warn', 'time'); return; }
+			await setScene(parseInt(s, 10));
+		}
+
+		// ---- 万年历每星期起始（0xEA）------------------------------------
+		// [EA] -> [EA, 0|1]；[EA,0|1] -> [EA,0]。0 = 星期一（出厂/老固件），
+		// 1 = 星期日。固件按这个值同时重排星期条和网格，所以改动会整刷一次；
+		// 值没变时固件不动屏，页面也就不要空等倒计时。
+		let curWeekStart = 0;
+
+		function renderWeekStart(v) {
+			curWeekStart = v ? 1 : 0;
+			const sel = document.getElementById('cal-week-start');
+			if (sel) sel.value = curWeekStart ? '1' : '0';
+			const hint = document.getElementById('cal-week-hint');
+			if (hint) hint.textContent = curWeekStart ? '当前：星期日为第一列' : '当前：星期一为第一列';
+		}
+
+		async function readWeekStart() {
+			if (!epdCharacteristic) return;
+			await bleWrite(0xEA);
+		}
+
+		async function setWeekStart(sun) {
+			const n = sun ? 1 : 0;
+			if (n === curWeekStart) { renderWeekStart(n); return; }
+			addLog(`万年历每周起始 0xEA 0x0${n} → ${n ? '星期日' : '星期一'}`, 'up', 'time');
+			if (!(await bleWrite(0xEA, [n]))) return;
+			renderWeekStart(n);
+			// 星期条和日期列一起变，只能三色整刷（与切场景同量级）。
+			await waitRepaint('万年历重新排版', 26);
+		}
+
+		// 0xFB / 0xE4 are accepted on BOTH characteristics; this page only
+		// opens the EPD one. Both handlers in firmware share ble_cmd_common().
+		async function calibrateTemp() {
+			const t = parseFloat(document.getElementById('cal-temp').value);
+			if (!isFinite(t) || t < -40 || t > 85) { addLog('室温请填 -40 ~ 85 之间的数字', 'err', 'time'); return; }
+			const c10 = Math.round(t * 10);
+			if (!(await bleWrite(0xFB, [c10 & 0xff, (c10 >> 8) & 0xff]))) return;
+			addLog(`已发送 0xFB 标定 ${t.toFixed(1)} °C；是否被接受以设备当前值 / NAK 提示为准（刚开机还没采样会回「条件未就绪」）`, 'ok', 'time');
+		}
+
+		// ------------------------------------------------------------------
+		// 自定节日（0xE9）
+		//
+		// 10 个每年重复的月日，不再区分生日 / 纪念日。名字最多 5 个汉字，由
+		// 浏览器渲染成 90x16 的 1-bit 位图下发，片上 SimSun16 字库放不下
+		// 任意名字。放在倒计时两个小行时，固件会自动省略「还有」二字，
+		// 名字本身不会被截断。
+		//
+		// 位图格式必须和固件 evt_label_draw() 完全一致：每行 12 字节（90 px），
+		// MSB = 最左像素，bit=1 表示有墨（黑）。每字 18 px 步进、16 px 高，
+		// 与 SimSun16 的 advance/ink 高度一致，所以位图标签和「春节」等内置
+		// 标签落在同一条基线上。
+		// ------------------------------------------------------------------
+		const EVT_KEY = 'evtTable';
+		const EVT_NAME_ROW = 12;      // ceil(90 / 8)
+		const EVT_NAME_LEN = 192;     // 12 B x 16 rows, per festival
+		const EVT_NAME_MAXW = 90;     // 5 glyphs x 18 px
+		const EVT_MAX_CHARS = 5;
+		const EVT_N = 10;
+
+		let evtData = null;
+
+		function evtDefaults() {
+			return {
+				evts: Array.from({ length: EVT_N }, () => ({ name: '', m: 0, d: 0, cal: 0, kind: 0 })),
+				// 和固件 settings_evt_defaults() 一致：时钟 高考/事件0/春节，
+				// 倒计时 大=高考、小=春节 + 事件0
+				slots: [0, 2, 1, 0, 1, 2],
+			};
+		}
+
+		function evtLoad() {
+			if (evtData) return evtData;
+			let o = null;
+			try { o = JSON.parse((window.BLZ && BLZ.get(EVT_KEY, '')) || 'null'); } catch (e) { o = null; }
+			evtData = evtDefaults();
+			if (o && Array.isArray(o.evts)) {
+				for (let i = 0; i < EVT_N; i++) {
+					const s = o.evts[i];
+					if (!s) continue;
+					evtData.evts[i] = {
+						name: typeof s.name === 'string' ? s.name : '',
+						m: s.m | 0, d: s.d | 0, cal: s.cal ? 1 : 0, kind: s.kind ? 1 : 0,
+					};
+				}
+			}
+			if (o && Array.isArray(o.slots)) {
+				for (let i = 0; i < 6; i++)
+					if (typeof o.slots[i] === 'number') evtData.slots[i] = o.slots[i];
+			}
+			return evtData;
+		}
+
+		function evtSave() {
+			try { if (window.BLZ) BLZ.set(EVT_KEY, JSON.stringify(evtLoad())); } catch (e) { }
+		}
+
+		// 名字 -> 1-bit 位图。字体与固件同族（宋体），阈值 140（和课程表一致：
+		// 12~16 px 的汉字在 1-bit 上笔画容易糊，阈值低了浅灰笔画会消失）。
+		//
+		// ⚠️ 不能直接画在 16 行画布上：16 px 宋体在 baseline=15 时墨迹会伸到
+		// 第 16 行（被裁掉一行），而且四周留白让名字看起来比内置「春节」小
+		// 一号、整体偏下。所以先画到一块大画布，量出墨迹的包围盒，再按墨迹
+		// 裁剪 + 垂直居中到 16 行、水平左移到 0。这样位图标签和 SimSun16 的
+		// 内置标签同高同基线，上下自然对齐。
+		const EVT_PAD = 4;                 // 大画布上下各留 4 行给越界墨迹
+		function evtNameBits(name) {
+			const chars = Array.from((name || '').trim()).slice(0, EVT_MAX_CHARS);
+			const bytes = new Uint8Array(EVT_NAME_LEN);
+			if (!chars.length) return { w: 0, bytes };
+
+			const cw = chars.length * 18;
+			const ch = 16 + EVT_PAD * 2;
+			const c = document.createElement('canvas');
+			c.width = cw; c.height = ch;
+			const g = c.getContext('2d', { willReadFrequently: true });
+			g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
+			g.fillStyle = '#000';
+			g.font = '16px "SimSun","Songti SC","Noto Serif CJK SC",serif';
+			g.textBaseline = 'alphabetic';
+			chars.forEach((ch2, i) => g.fillText(ch2, i * 18, 15 + EVT_PAD));
+			const img = g.getImageData(0, 0, cw, ch).data;
+			const dark = (x, y) => {
+				const p = (y * cw + x) * 4;
+				return (img[p] * 299 + img[p + 1] * 587 + img[p + 2] * 114) / 1000 < 140;
+			};
+
+			let top = ch, bot = -1, left = cw, right = -1;
+			for (let y = 0; y < ch; y++)
+				for (let x = 0; x < cw; x++)
+					if (dark(x, y)) {
+						if (y < top) top = y;
+						if (y > bot) bot = y;
+						if (x < left) left = x;
+						if (x > right) right = x;
+					}
+			if (bot < 0) return { w: 0, bytes };      // 空白名字
+
+			const ih = bot - top + 1;
+			// 墨迹比 16 行高时取中间 16 行；矮时上下居中。
+			const oy = top + Math.floor((ih - 16) / 2);
+			const w = Math.min(EVT_NAME_MAXW, right - left + 1);
+			for (let y = 0; y < 16; y++) {
+				const sy = oy + y;
+				if (sy < 0 || sy >= ch) continue;
+				for (let x = 0; x < w; x++) {
+					if (dark(left + x, sy)) bytes[y * EVT_NAME_ROW + (x >> 3)] |= 0x80 >> (x & 7);
+				}
+			}
+			return { w, bytes };
+		}
+
+		// v1.2.6：6 个显示位置一律最多 5 字（90 px）。倒计时两个小行只有
+		// 164 px，装不下「5 字名字 + 还有 + 3 位天数」，所以固件在名字超过
+		// 2 字时自动省略「还有」，而不是把名字截断 —— 用户填什么就显示什么。
+		function evtNameLimit(i) {
+			return EVT_MAX_CHARS;
+		}
+
+		// 显示位置变化后把上限 / 提示重新套一遍（现在所有位置都是 5 字，
+		// 但保留这个钩子：以后若某个位置需要收紧，改 evtNameLimit 即可）。
+		function evtApplyNameLimits() {
+			const d = evtLoad();
+
+			for (let i = 0; i < EVT_N; i++) {
+				const lim = evtNameLimit(i);
+				const el = document.querySelector(`input.evt-name[data-evt-idx="${i}"]`);
+				if (el) {
+					el.maxLength = lim;
+					el.title = '最多 5 个汉字';
+					el.value = (d.evts[i].name || '').slice(0, lim);
+				}
+			}
+		}
+
+		function evtRenderRows() {
+			const host = document.getElementById('evt-list');
+			if (!host) return;
+			host.innerHTML = '';
+
+			const d = evtLoad();
+
+			for (let i = 0; i < EVT_N; i++) {
+				const e = d.evts[i];
+				const row = document.createElement('div');
+				row.className = 'evt-row';
+
+				const lim = evtNameLimit(i);
+				const name = document.createElement('input');
+				name.className = 'evt-name';
+				name.dataset.evtIdx = String(i);
+				name.maxLength = lim;
+				name.title = '最多 5 个汉字';
+				name.placeholder = `节日 ${i + 1}`;
+				name.value = (e.name || '').slice(0, lim);
+
+				const cal = document.createElement('select');
+				cal.className = 'evt-cal';
+				for (const [v, t] of [['0', '农历'], ['1', '公历']]) {
+					const o = document.createElement('option');
+					o.value = v; o.textContent = t;
+					if (String(e.cal) === v) o.selected = true;
+					cal.appendChild(o);
+				}
+
+				const mk = (cls, ph, max) => {
+					const el = document.createElement('input');
+					el.className = cls;
+					el.type = 'number';
+					el.min = 1; el.max = max;
+					el.placeholder = ph;
+					el.value = (cls === 'evt-m' ? e.m : e.d) || '';
+					return el;
+				};
+				const mEl = mk('evt-m', '月', 12);
+				const dEl = mk('evt-d', '日', 31);
+
+				const sync = () => {
+					e.name = name.value.trim().slice(0, name.maxLength);
+					e.cal = parseInt(cal.value, 10) ? 1 : 0;
+					e.m = Math.max(0, Math.min(12, parseInt(mEl.value, 10) || 0));
+					e.d = Math.max(0, Math.min(31, parseInt(dEl.value, 10) || 0));
+					e.kind = 0;              // v1.2.5: 生日/纪念日 不再区分
+					evtSave();
+					evtFillSlots();          // 名字改了，下拉里的条目也要跟着变
+				};
+				name.addEventListener('input', sync);
+				cal.addEventListener('change', sync);
+				mEl.addEventListener('input', sync);
+				dEl.addEventListener('input', sync);
+
+				const no = document.createElement('span');
+				no.className = 'evt-no';
+				no.textContent = String(i + 1).padStart(2, '0');
+				row.appendChild(no);
+				row.appendChild(name);
+				row.appendChild(cal);
+				row.appendChild(mEl);
+				row.appendChild(dEl);
+				host.appendChild(row);
+			}
+		}
+
+		function evtFillSlots() {
+			const d = evtLoad();
+			for (let s = 0; s < 6; s++) {
+				const sel = document.getElementById('slot-' + s);
+				if (!sel) continue;
+				const cur = d.slots[s];
+				const opts = [[0, '高考倒计'], [1, '春节倒计']];
+				for (let i = 0; i < EVT_N; i++) {
+					const e = d.evts[i];
+					const base = e.name || `节日 ${i + 1}`;
+					opts.push([2 + i, (e.m && e.d ? base : base + '（未设置）')]);
+				}
+				if (s !== 3) opts.push([255, '不显示']);
+				sel.innerHTML = '';
+				let hit = false;
+				for (const [v, t] of opts) {
+					const o = document.createElement('option');
+					o.value = v; o.textContent = t;
+					if (v === cur) { o.selected = true; hit = true; }
+					sel.appendChild(o);
+				}
+				// 大数字不能空：固件也会拒绝 0xFF，这里回落到高考
+				if (!hit) {
+					if (s === 3) { sel.value = '0'; d.slots[s] = 0; }
+					else { sel.value = '255'; d.slots[s] = 255; }
+				}
+				sel.onchange = () => {
+					d.slots[s] = parseInt(sel.value, 10);
+					evtSave();
+					evtApplyNameLimits();
+				};
+			}
+		}
+
+		// 一次下发最多 26 笔（10 日期 + 10 名字 + 6 显示位），三个入口都会走到
+		// 这里：「下发到设备」「只下发显示设置」「重新下发」。同一批命令同时
+		// 跑两遍时，两笔 198 B 的长写会挤在同一个特征上，Chrome 的 Windows
+		// GATT 后端直接抛 "GATT Error Unknown."，之后整条 bearer 都废了（每一
+		// 笔都秒失败）——所以必须单飞，并在发送期间锁住按钮。
+		let evtBusy = false;
+
+		function evtUploadLock(off) {
+			for (const id of ['evt-upload', 'evt-upload-slots']) {
+				const b = document.getElementById(id);
+				if (b) b.disabled = off || !epdCharacteristic;
+			}
+		}
+
+		async function evtUpload(slotsOnly) {
+			if (evtBusy) {
+				addLog('上一批还在发，等它结束再点（同一批命令叠着发会互相挤掉）', 'warn', 'evt');
+				return;
+			}
+			const d = evtLoad();
+			const st = document.getElementById('evt-state');
+			const say = (t) => { if (st) st.textContent = t; };
+
+			// 中途断掉以前是静默 return，用户看不出停在哪一步、哪些已经写进去了。
+			// 现在把失败那一步说出来：已经落盘的部分保留，等设备刷完屏再点一次即可
+			// （都是幂等写，重复下发不会写坏）。
+			const put = async (arr, what) => {
+				if (await bleWrite(0xE9, arr)) {
+					// 26 笔背靠背会把 Chrome 的 GATT 队列顶满，固件也来不及把
+					// RAM 里的改动落 flash；每笔隔 45 ms，整批只慢 1.2 s。
+					await sleep(45);
+					return true;
+				}
+				addLog(`下发中断：${what} 没写进去。前面已写入的保留；`
+					+ `若设备正在整屏刷新，等它刷完再点一次「下发」即可。`, 'err', 'evt');
+				// 一笔写失败之后，Chrome 的 ATT 事务经常就废了（后面每笔都秒失败），
+				// 而 gatt.connected 还可能报 true —— 光看重连标志不够。直接断开重连
+				// 拿一条干净的 bearer，比让用户自己点「断开/连接」可靠。
+				addLog('GATT 链路已不可用，正在自动重连（已写入的保留，连上后再点「下发」）', 'warn', 'conn');
+				reConnect();
+				return false;
+			};
+
+			evtBusy = true;
+			evtUploadLock(true);
+			try {
+				if (!slotsOnly) {
+					for (let i = 0; i < EVT_N; i++) {
+						const e = d.evts[i];
+						const on = e.m >= 1 && e.d >= 1;
+						// 2000 是闰年，和固件 solar_month_days(2000, m) 一致，
+						// 所以公历 2/29 是合法输入，平年会折到 2/28。
+						const maxD = e.cal ? new Date(2000, e.m, 0).getDate() : 30;
+						const label = `节日 ${i + 1}`;
+						if (on && (!(e.m >= 1 && e.m <= 12) || e.d > maxD)) {
+							addLog(`${label} 的日期不合法（${e.cal ? '公历' : '农历'} ${e.m} 月只有 1-${maxD} 日）`, 'err', 'evt');
+							return;
+						}
+						say(`下发 ${i + 1}/10…`);
+						if (!(await put([0x02, i, on ? e.m : 0, on ? e.d : 0, e.cal, e.kind],
+						                `${label} 的日期`))) return;
+						if (!on) continue;
+
+						const bm = evtNameBits(e.name);
+						if (!bm.w) {
+							// 名字清空：只丢位图，日期保留（固件画「重要」）
+							if (!(await put([0x03, i, 0, 0, 0], `${label} 的名字`))) return;
+							continue;
+						}
+						const p = [0x03, i, bm.w, 0, 0];
+						for (let k = 0; k < EVT_NAME_LEN; k++) p.push(bm.bytes[k]);
+						if (!(await put(p, `${label} 的名字位图`))) return;
+					}
+				}
+
+				for (let s = 0; s < 6; s++) {
+					if (!(await put([0x05, s, d.slots[s]], `第 ${s + 1} 个倒计位`))) return;
+				}
+				say(`已下发 ${new Date().toLocaleTimeString()}`);
+				addLog(slotsOnly ? '显示位置已下发（0xE9 05 ×6），刷新一次即可看到'
+				                 : '自定节日与显示位置已下发（0xE9 02/03/05），刷新一次即可看到', 'ok', 'evt');
+			} finally {
+				evtBusy = false;
+				evtUploadLock(false);
+				refreshConnUI();   // 恢复 data-conn 的统一门槛（刷新中仍然锁着）
+			}
+		}
+
+		function evtResetAll() {
+			evtData = evtDefaults();
+			evtSave();
+			evtRenderRows();
+			evtFillSlots();
+			const st = document.getElementById('evt-state');
+			if (st) st.textContent = '已清空（还没下发）';
+		}
+
+		// Explicit replay of what remember.js restored into the inputs. Not
+		// automatic on connect: a 30 s full refresh on every connect is worse
+		// than one click here. These two writes only touch RAM/flash, no repaint.
+		async function resendRememberedSettings() {
+			addLog('按记住的值重新下发 0xFB + 0xE9（不重绘）', 'up', 'evt');
+			await calibrateTemp();
+			await evtUpload();
+			addLog('已发完，可点「读取设备当前值」核对是否落盘', 'ok', 'evt');
+		}
+
+		async function repaint() {
+			addLog('重绘当前页 0xE2', 'up', 'time');
+			if (!(await bleWrite(0xE2))) return;
+			await waitRepaint('重绘');
+		}
+
+		// 整屏刷新由主循环执行，期间连 BLE 都读不到状态，所以这里锁住按钮并
+		// 倒计时，刷完再自动回读一次（默认读设备时间，传图流程传 0x0B 读上传状态）。
+		// 场景 1（时钟）首次进入是约 30 秒的 OTP 整刷，setScene() 会传 34 秒。
+		async function waitRepaint(label, sec = 22, readCmd = 0x0D) {
+			repainting = true;
+			refreshConnUI();
+			for (let i = sec; i > 0; i--) {
+				setStatus(`${label}：整屏刷新中，剩余 ${i} 秒…`);
+				await new Promise(r => setTimeout(r, 1000));
+			}
+			repainting = false;
+			refreshConnUI();
+			setStatus(`${label}：完成`, 'done');
+			// 回读会带出 readCmd 对应的标签（0x0B→传图 / 0x0D→对时）
+			await bleWrite(readCmd);
+		}
+
+		function convert_dithering() {
+			const canvas = document.getElementById('canvas');
+			const ctx = canvas.getContext('2d');
+			const mode = document.getElementById('dithering').value;
+			if (mode.startsWith('bwr')) {
+				ditheringCanvasByPalette(canvas, bwrPalette, mode);
+			} else {
+				dithering(ctx, canvas.width, canvas.height, parseInt(document.getElementById('threshold').value), mode);
+			}
+		}
+
+		function reload_dither() {
+			// 重新应用抖动（基于当前画布内容）
+			convert_dithering();
+			addLog('已重新取模', 'ok', 'img');
+		}
+
+		function clear_canvas() {
+			if (confirm('确认清空画布？')) {
+				const canvas = document.getElementById('canvas');
+				const ctx = canvas.getContext('2d');
+				ctx.fillStyle = '#fff';
+				ctx.fillRect(0, 0, canvas.width, canvas.height);
+				addLog('画布已清空', 'ok', 'img');
+			}
+		}
+
+		function update_image() {
+			const fileInput = document.getElementById('image_file');
+			if (fileInput.files.length === 0) return;
+			const file = fileInput.files[0];
+			const canvas = document.getElementById('canvas');
+			const ctx = canvas.getContext('2d');
+			const img = new Image();
+			img.onload = function() {
+				// 居中铺满 400x300（保持比例裁切）
+				const cw = canvas.width, ch = canvas.height;
+				const scale = Math.max(cw / img.width, ch / img.height);
+				const dw = img.width * scale, dh = img.height * scale;
+				const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+				ctx.fillStyle = '#fff';
+				ctx.fillRect(0, 0, cw, ch);
+				ctx.drawImage(img, dx, dy, dw, dh);
+				convert_dithering();
+				addLog(`图片已加载并取模：${file.name}`, 'ok', 'img');
+			};
+			img.src = URL.createObjectURL(file);
+		}
+
+		// ---- 画布手绘 ----
+		function setupDrawing() {
+			const canvas = document.getElementById('canvas');
+			const ctx = canvas.getContext('2d');
+			let drawing = false;
+
+			function getPos(e) {
+				const rect = canvas.getBoundingClientRect();
+				const scaleX = canvas.width / rect.width;
+				const scaleY = canvas.height / rect.height;
+				return {
+					x: (e.clientX - rect.left) * scaleX,
+					y: (e.clientY - rect.top) * scaleY
+				};
+			}
+
+			canvas.addEventListener('mousedown', e => { drawing = true; draw(e); });
+			canvas.addEventListener('mousemove', e => { if (drawing) draw(e); });
+			canvas.addEventListener('mouseup', () => { drawing = false; });
+			canvas.addEventListener('mouseleave', () => { drawing = false; });
+			canvas.addEventListener('touchstart', e => { e.preventDefault(); drawing = true; draw(e.touches[0]); });
+			canvas.addEventListener('touchmove', e => { e.preventDefault(); if (drawing) draw(e.touches[0]); });
+			canvas.addEventListener('touchend', () => { drawing = false; });
+
+			function draw(e) {
+				const pos = getPos(e);
+				const color = document.getElementById('paint-color').value;
+				const size = parseInt(document.getElementById('paint-size').value);
+				ctx.fillStyle = color;
+				ctx.beginPath();
+				ctx.arc(pos.x, pos.y, size, 0, Math.PI * 2);
+				ctx.fill();
+			}
+		}
+
+		// 设备回包统一入口。抽成具名函数是为了能被测试脚本直接挂到假特征值上，
+		// 也省得回调体越写越长。
+		function onEpdNotify(event) {
+			// 用 byteOffset/byteLength 取，别直接用 .buffer：万一浏览器给的是
+			// 大 buffer 上的一个视图，直接读 .buffer 会把无关字节算进来。
+			const v = event.target.value;
+			const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+			const hex = [...b].map(x => x.toString(16).padStart(2, '0')).join(' ');
+			if (b[0] === 0x0D && b.length >= 11) {
+				// [0x0D, unix32 BE, year_hi, year_lo, month, day, week, scene]
+				const unix = (((b[1] << 24) | (b[2] << 16) | (b[3] << 8) | b[4]) >>> 0);
+				const year = (b[5] << 8) | b[6];
+				const d = new Date(unix * 1000);
+				const txt = `${year}-${pad2(b[7])}-${pad2(b[8])} `
+					+ `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
+					+ ` 周${WEEK_CN[b[9]] || '?'} · scene ${b[10]}`
+					+ (SCENE_NAMES[b[10]] ? `（${SCENE_NAMES[b[10]]}）` : '');
+				document.getElementById('devclock').textContent = txt;
+				addLog('⇐ 设备时间: ' + txt, 'down', 'time');
+			} else if (b[0] === 0xE8 && b.length >= 3) {
+				onTtReply(b);
+			} else if (b[0] === 0xE7 && b.length >= 7) {
+				onPreciseTime(b);
+			} else if (b[0] === 0xE6 && b.length >= 8) {
+				onTimeTrim(b);
+			} else if (b[0] === 0x0B && b.length >= 8) {
+				handleStatusBytes(b);
+			} else if (b[0] === 0xFE && b.length >= 8) {
+				// [0xFE, major, minor, patch, abi, diag_len, buf_hi, buf_lo]
+				const abi = b[4];
+				addLog(`⇐ 固件 v${b[1]}.${b[2]}.${b[3]} · 协议 ABI ${abi} · `
+					+ `0x0B ${b[5]}B · 帧缓冲 ${(b[6] << 8) | b[7]}B`
+					+ (abi < 2 ? '（老固件：无命令校验/32字节诊断）' : ''), 'down', 'img');
+			} else if (b[0] === 0xEE && b.length >= 3) {
+				const NAK_WHY = {
+					1: '包长不足',
+					2: '未知命令（0x03/0x04 已在本版固件移除，传图请用流式 API）',
+					3: '面板仍在刷新（BUSY 未释放）—— 等它落下后重发 0x08，数据已经在面板里',
+					4: '参数越界（场景 / 日期 / 自定节日（农历或公历）/ 名字位图越界 / MAC 不合法，设置未被修改）',
+					5: '条件未就绪（温度未采样、或 flash 扇区状态不允许写入）'
+				};
+				const why = NAK_WHY[b[2]] || `原因 ${b[2]}`;
+				addLog(`⇐ 命令被拒: 0x${b[1].toString(16).padStart(2, '0')} · ${why}`, 'err', currentTag);
+			} else if (b[0] === 0xE9 && b.length >= 3) {
+				// [E9, sub, status]。一次「下发」最多 26 条（10 日期 + 10 名字位图
+				// + 6 个显示位），逐条打日志会把面板刷满，所以成功不吭声；失败
+				// 必须看得见（NAK 另有 0xEE 分支）。
+				if (b[2] !== 0) {
+					const EVT_SUB = { 2: '日期', 3: '名字位图', 4: '清除', 5: '倒计位' };
+					addLog(`⇐ 自定节日 · ${EVT_SUB[b[1]] || ('子命令 0x' + b[1].toString(16))}`
+						+ ` 未写入（status ${b[2]}）`, 'err', 'evt');
+				}
+			} else if (b[0] === 0xEA && b.length >= 2) {
+				// [EA, v] 万年历每星期起始：0 星期一 / 1 星期日
+				renderWeekStart(b[1]);
+				addLog(`⇐ 万年历每周起始：${b[1] ? '星期日' : '星期一'}为第一列`, 'down', 'time');
+			} else if (b[0] === 0x8F) {
+				// 0x0F 的完成回执：缓冲里的那个 plane 已经写进面板 RAM。
+				// 只记时间戳，flushPlane() 靠它判断回执到没到（见那里的注释）。
+				lastFlushAt = Date.now();
+				addLog('⇐ 0x8F 面板已接收该 plane（缓冲可复用）', 'down', 'img');
+			} else {
+				addLog(`⇐ 设备返回: ${hex}`, 'down', currentTag);
+			}
+		}
+
+		// ---- 蓝牙连接 ----
+		async function connect() {
+			if (epdCharacteristic == null && bleDevice != null) {
+				addLog('正在连接: ' + bleDevice.name, '', 'conn');
+				if (window.BLZ && bleDevice.name) BLZ.set('deviceName', bleDevice.name);
+				updateLastSceneLabel();
+				gattServer = await bleDevice.gatt.connect();
+				addLog('已找到 GATT Server', 'ok', 'conn');
+
+				epdService = await gattServer.getPrimaryService(SERVICE_UUID);
+				addLog('已找到 EPD 服务', 'ok', 'conn');
+
+				epdCharacteristic = await epdService.getCharacteristic(CHAR_UUID);
+				addLog('已连接特征值', 'ok', 'conn');
+
+				await epdCharacteristic.startNotifications();
+				epdCharacteristic.addEventListener('characteristicvaluechanged', onEpdNotify);
+
+				document.getElementById('connectbutton').innerHTML = '断开';
+				refreshConnUI();
+				readDeviceTime(); // 连上就读一次，卡片里立刻显示设备时间
+				readWeekStart();  // 万年历第一列（老固件不回这条，下拉保持默认）
+				probeFwStream(); // 顺便确认固件是不是"边收边写"版本
+				autoSyncTime();  // 连接后自动对时（复选框可关），不阻塞后面的初始化
+			}
+		}
+
+		// Web Bluetooth 的 filters 与 acceptAllDevices 互斥。默认按广播名前缀
+		// 过滤（固件广播名 = WZBZ_ + MAC 后 6 位），只列出自己的设备；勾上
+		// 「全部」才退回全量扫描。与 index.html 共用同一个偏好键。
+		function scanOptions() {
+			const all = document.getElementById('scan-all');
+			const opts = { optionalServices: [SERVICE_UUID, OTA_SVC] };
+			if (all && all.checked) opts.acceptAllDevices = true;
+			else opts.filters = [{ namePrefix: 'WZBZ_' }];
+			return opts;
+		}
+
+		async function preConnect() {
+			if (gattServer != null && gattServer.connected) {
+				if (bleDevice != null && bleDevice.gatt.connected)
+					bleDevice.gatt.disconnect();
+			} else {
+				reconnectTrys = 0;
+				try {
+					const opts = scanOptions();
+					addLog(opts.acceptAllDevices ? '扫描：不过滤，列出全部蓝牙设备'
+						: '扫描：只列出广播名以 WZBZ_ 开头的设备（勾「全部」可取消过滤）', '', 'conn');
+					// 勾「全部」时不套用上次缓存的设备，直接弹完整选择器 ——
+					// 换设备、换过 MAC、广播名被改坏都走这条路。
+					if (opts.acceptAllDevices || !window.BLZ) {
+						bleDevice = await navigator.bluetooth.requestDevice(opts);
+						if (window.BLZ && bleDevice) BLZ.set('deviceId', bleDevice.id);
+					} else {
+						bleDevice = await BLZ.pickDevice(opts);
+					}
+				} catch (e) {
+					addLog('请检查蓝牙是否开启，且浏览器支持 Web Bluetooth', 'err', 'conn');
+					return;
+				}
+				bleDevice.addEventListener('gattserverdisconnected', disconnect);
+				try {
+					await connect();
+				} catch (e) {
+					addLog('连接失败: ' + (e.message || e), 'err', 'conn');
+					resetVariables();
+				}
+			}
+		}
+
+		function disconnect() {
+			resetVariables();
+			repainting = false;
+			addLog('已断开连接', 'warn', 'conn');
+			document.getElementById('connectbutton').innerHTML = '连接设备';
+			document.getElementById('devclock').textContent = '-- 未连接 --';
+			refreshConnUI();
+		}
+
+		function reConnect() {
+			if (bleDevice != null && bleDevice.gatt && bleDevice.gatt.connected)
+				bleDevice.gatt.disconnect();
+			resetVariables();
+			addLog('正在重新连接', '', 'conn');
+			setTimeout(async () => { await connect(); }, 300);
+		}
+
+		// =====================================================================
+		// 固件升级（BLE OTA v2，高速版）
+		// 协议对应固件 src/ota.c：
+		//   01 START  [01][len:4 LE][crc32:4 LE]        -> 81 status
+		//   02 DATA   [02][offset:3 LE][data 1..240]    -> 成功静默，失败 82 status
+		//   03 FINISH [03]                             -> 83 status（回读暂存区校验 CRC）
+		//   04 QUERY  [04]                             -> 84 written:4 crc32:4 max_chunk:2
+		//   05 APPLY  [05]                             -> 85 status，随后拷贝并重启
+		//
+		// 速度：ATT MTU 247 → 244 字节 value，扣掉 4 字节头，一包 240 字节数据。
+		// 130KB 镜像约 560 包；旧的 16 字节包要 8400 包，慢一个数量级。
+		// 链路：0x0B[octets]=27 说明 Windows 不接 DLE，一包 244 B 会被 LL 层
+		// 切成 ~11 片，但它仍是单次 ATT 往返能带的最大数据；改按 20 B 分包
+		// 会把往返次数放大约 15 倍，反而更慢。所以这里保持 240 B，
+		// 数据包用 writeValueWithResponse：固件对 offset 要求严格递增，丢一包
+		// 就要整段重来，所以宁可多等一个 ATT 响应，也不做无响应连发。
+		// =====================================================================
+		const OTA_SVC = '0000221f-0000-1000-8000-00805f9b34fb';
+		const OTA_CHR = '0000331f-0000-1000-8000-00805f9b34fb';
+		const OTA_MAX_IMAGE = 0x30000;   // 与固件 OTA_MAX_SIZE（192KB）一致
+		const OTA_CHUNK_FAST = 240;      // MTU 247 → 244 - 4 字节头
+		const OTA_CHUNK_SAFE = 16;       // 旧固件只认这个（见 QUERY 回包长度）
+
+		const OTA_ST_TEXT = [
+			'成功', '长度越界', 'CRC 不符', 'Flash 擦写失败',
+			'数据包乱序（有丢包）', '状态错误（没收到 START）', '接收字节数与声明不符',
+			'暂存区回读校验不符'
+		];
+
+		let otaChar = null;
+		let otaImage = null;
+		let otaImageName = '';
+		let otaMaxChunk = OTA_CHUNK_SAFE;   // 由 QUERY 决定，缺省按旧固件算
+		let otaVerified = false;            // FINISH 通过才允许 APPLY
+		let otaPend = null;
+		let otaBusy = false;
+		let otaErr = null;          // 数据阶段固件推来的 0x82 状态（非 null 就中止）
+
+		function otaState(txt) {
+			document.getElementById('ota_state').textContent = txt;
+		}
+
+		function otaInfo(html, cls) {
+			const el = document.getElementById('ota_info');
+			el.innerHTML = html;
+			el.className = 'ota-info' + (cls ? ' ' + cls : '');
+		}
+
+		// OTA 按钮的可用性：连接 + 非刷新中 + （上传要有镜像 / APPLY 要通过校验）
+		function updateOtaButtons() {
+			const ready = !!epdCharacteristic && !repainting && !otaBusy;
+			const up = document.getElementById('ota_up_btn');
+			const q = document.getElementById('ota_query_btn');
+			const ap = document.getElementById('ota_apply_btn');
+			if (up) up.disabled = !(ready && otaImage);
+			if (q) q.disabled = !ready;
+			if (ap) ap.disabled = !(ready && otaVerified && otaImage);
+		}
+
+		// CRC-32（poly 0xEDB88320，初值/末值取反），与固件、zlib 三方一致
+		const OTA_CRC_NIB = [
+			0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC,
+			0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+			0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+			0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C
+		];
+
+		function otaCrc32(u8) {
+			let crc = 0xFFFFFFFF;
+			for (let i = 0; i < u8.length; i++) {
+				crc ^= u8[i];
+				crc = (crc >>> 4) ^ OTA_CRC_NIB[crc & 0x0F];
+				crc = (crc >>> 4) ^ OTA_CRC_NIB[crc & 0x0F];
+			}
+			return (crc ^ 0xFFFFFFFF) >>> 0;
+		}
+
+		function otaHex32(v) {
+			return '0x' + (v >>> 0).toString(16).toUpperCase().padStart(8, '0');
+		}
+
+		// 应用镜像的有效性：0x08 处必须是 "TLNK"（换行写是因为小端存成 KNLT）
+		function otaCheckImage(u8) {
+			if (u8.length < 1024) return '文件太小，不像固件';
+			if (u8.length > OTA_MAX_IMAGE)
+				return `文件 ${u8.length} 字节，超过设备上限 ${OTA_MAX_IMAGE} 字节`;
+			if (!(u8[8] === 0x4B && u8[9] === 0x4E && u8[10] === 0x4C && u8[11] === 0x54))
+				return '0x08 处没有 TLNK 启动头，不是有效固件';
+			return null;
+		}
+
+		function otaSetImage(u8, name) {
+			const err = otaCheckImage(u8);
+			if (err) {
+				otaImage = null;
+				otaVerified = false;
+				otaInfo(name + ' — ' + err, 'bad');
+				otaState('镜像不可用');
+				addLog(`OTA 镜像无效：${name} — ${err}`, 'err', 'ota');
+				updateOtaButtons();
+				return;
+			}
+			otaImage = u8;
+			otaImageName = name;
+			otaVerified = false;
+			const crc = otaCrc32(u8);
+			otaInfo(`<b>${name}</b><br>${u8.length} 字节 (${otaHex32(u8.length)}) · `
+				+ `CRC32 <b>${otaHex32(crc)}</b> · 每包 ${otaMaxChunk} 字节 → `
+				+ `${Math.ceil(u8.length / otaMaxChunk)} 包`, 'good');
+			otaState('镜像已读入，可以开始传输');
+			addLog(`OTA 镜像已读入：${name}，${u8.length} 字节，CRC32 ${otaHex32(crc)}`, 'ok', 'ota');
+			updateOtaButtons();
+		}
+
+		function otaPickFile() {
+			const f = document.getElementById('ota_file').files[0];
+			if (!f) { otaImage = null; otaVerified = false; otaInfo('未选择固件'); otaState('待机'); updateOtaButtons(); return; }
+			f.arrayBuffer().then(b => otaSetImage(new Uint8Array(b), f.name));
+		}
+
+		// 方便调试：直接读仓库里的 Firmware/WZBZ.bin（file:// 打开时浏览器
+		// 会拒绝 fetch 本地文件，只有 http(s) 或 localhost 下能用）
+		async function otaLoadBuilt() {
+			try {
+				const r = await fetch('../Firmware/WZBZ.bin', { cache: 'no-store' });
+				if (!r.ok) throw new Error('HTTP ' + r.status);
+				otaSetImage(new Uint8Array(await r.arrayBuffer()), 'Firmware/WZBZ.bin');
+			} catch (e) {
+				addLog('读不到 Firmware/WZBZ.bin（' + (e.message || e) + '）：'
+					+ 'file:// 打开时请用「选择文件」手动挑，或把页面放到 localhost 再试', 'warn', 'ota');
+			}
+		}
+
+		async function otaAttach() {
+			if (otaChar) return true;
+			if (!gattServer || !gattServer.connected) {
+				addLog('OTA：还没连接设备', 'err', 'ota');
+				return false;
+			}
+			const svc = await gattServer.getPrimaryService(OTA_SVC);
+			otaChar = await svc.getCharacteristic(OTA_CHR);
+			await otaChar.startNotifications();
+			otaChar.addEventListener('characteristicvaluechanged', ev => {
+				const v = ev.target.value;
+				const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+				if (b[0] === 0x82 && b.length >= 2) {
+					// 数据阶段只在出错时才推 0x82
+					otaErr = b[1];
+					addLog(`OTA 拒绝数据包: ${OTA_ST_TEXT[b[1]] || ('状态 ' + b[1])}`, 'err', 'ota');
+				}
+				// 应答常常比 write 的 Promise 先到，所以等待方必须在写之前就登记好
+				if (otaPend && b[0] === otaPend.op) {
+					const p = otaPend;
+					otaPend = null;
+					p.resolve(b);
+				}
+			});
+			addLog('OTA 服务已就绪（特征 331F）', 'ok', 'ota');
+			return true;
+		}
+
+		// 先登记再写：等指定 opcode 的通知
+		function otaArm(op, ms, label) {
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => {
+					if (otaPend && otaPend.op === op) otaPend = null;
+					reject(new Error((label || ('等 ' + op.toString(16))) + ' 超时'));
+				}, ms);
+				otaPend = { op, resolve: v => { clearTimeout(timer); resolve(v); } };
+			});
+		}
+
+		// 写失败时可能来不及 await 这个 Promise，先挂个空 catch，避免控制台里
+		// 冒出一堆 UnhandledPromiseRejection（不影响流程，但会吓人）。
+		function otaArmQuiet(op, ms, label) {
+			const p = otaArm(op, ms, label);
+			p.catch(() => { });
+			return p;
+		}
+
+		// 和传图走同一条 GATT 队列：同一个连接上的写操作在浏览器里是排队的，
+		// 传图卡住时直接插一条 OTA 写同样会 "already in progress"。
+		async function otaWrite(bytes, ms = 3000) {
+			const buf = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+			for (let attempt = 1; ; attempt++) {
+				try {
+					await gattWrite(buf, ms, otaChar);
+					return;
+				} catch (e) {
+					if (isDisconnected(e)) throw new Error('连接已断');
+					if (isBusyError(e) && attempt < 4) { await sleep(300 * attempt); continue; }
+					if (attempt >= 3) throw e;
+					await sleep(120);
+				}
+			}
+		}
+
+		// 读设备 OTA 状态：已收字节 / 运行中的 CRC / 允许的最大包
+		async function otaQuery(quiet) {
+			currentTag = 'ota';
+			if (!(await otaAttach())) return null;
+			try {
+				const p = otaArmQuiet(0x84, 4000, 'QUERY');
+				await otaWrite([0x04]);
+				const b = await p;
+				const written = (b[1] | (b[2] << 8) | (b[3] << 16) | (b[4] << 24)) >>> 0;
+				const crc = (b[5] | (b[6] << 8) | (b[7] << 16) | (b[8] << 24)) >>> 0;
+				let cap = 0;
+				if (b.length >= 11) cap = b[9] | (b[10] << 8);
+				otaMaxChunk = cap > 0 ? Math.min(cap, OTA_CHUNK_FAST) : OTA_CHUNK_SAFE;
+				const fast = cap > 0 ? `支持高速 OTA，每包 ≤ ${otaMaxChunk} 字节` : '旧固件（只支持 16 字节/包，且其整页偏移 bug 会变砖）';
+				if (!quiet) {
+					addLog(`⇐ OTA 状态: 已暂存 ${written} 字节, 累计 CRC32 ${otaHex32(crc)}；${fast}`, cap > 0 ? 'down' : 'warn', 'ota');
+				}
+				otaState(`${fast}｜设备暂存 ${written} 字节`);
+				if (otaImage) {
+					const crc2 = otaCrc32(otaImage);
+					otaInfo(`<b>${otaImageName}</b><br>${otaImage.length} 字节 · CRC32 ${otaHex32(crc2)} · `
+						+ `每包 ${otaMaxChunk} 字节 → ${Math.ceil(otaImage.length / otaMaxChunk)} 包`, 'good');
+				}
+				updateOtaButtons();
+				return { written, crc, cap };
+			} catch (e) {
+				addLog('OTA QUERY 失败: ' + (e.message || e), 'err', 'ota');
+				return null;
+			}
+		}
+
+		async function otaUpload() {
+			if (!otaImage) { addLog('OTA：先选固件', 'err', 'ota'); return; }
+			if (otaBusy) return;
+			currentTag = 'ota';
+			otaBusy = true;
+			updateOtaButtons();
+			repainting = true;      // 上传期间锁住传图/切页按钮
+			refreshConnUI();
+			const t0 = performance.now();
+			const prog = document.getElementById('ota_prog');
+			prog.value = 0;
+			try {
+				if (!(await otaAttach())) throw new Error('OTA 服务不可用');
+
+				// 先握手：拿到设备允许的包长。新固件回 11 字节，旧固件只有 9 字节。
+				const st0 = await otaQuery(true);
+				if (!st0) throw new Error('设备没有回应 QUERY（OTA 服务不可用？）');
+				if (st0.cap === 0) {
+					addLog('⚠ 设备固件不支持高速 OTA：将按 16 字节/包发送。'
+						+ '该版本还有整页偏移 bug，强烈建议先用 SWS 烧一次新固件', 'err', 'ota');
+				}
+
+				const data = otaImage;
+				const crc = otaCrc32(data);
+				let chunk = otaMaxChunk;   // MTU 降包重发时会改写，不能是 const
+				addLog(`OTA 开始: ${data.length} 字节, CRC32 ${otaHex32(crc)}, 每包 ${chunk} 字节`, 'ok', 'ota');
+				// 0x0B 的 octets 字段（DIAG 按名读取）反映实际 LL 包长。
+				const oct = lastStatus && lastStatus.oct != null ? lastStatus.oct : null;
+				if (oct !== null && oct <= 27) {
+					const attValue = 4 + chunk;
+					const llPkts = Math.ceil(attValue / Math.max(1, oct - 4));
+					addLog(`链路 ${oct} B/包（DLE 未生效）：每 ${attValue} B ATT 写约 ${llPkts} 个 LL 包；`
+						+ `${chunk} B 已是单次往返上限，缩小包长会更慢`, 'info', 'ota');
+				}
+
+				// START：首次会把连接间隔降到 7.5ms，这一次的参数更新可能吃掉应答，允许重发
+				let r1 = null;
+				for (let attempt = 1; attempt <= 3 && !r1; attempt++) {
+					try {
+						const p = otaArmQuiet(0x81, 5000, 'START');
+						const s = new Uint8Array(9);
+						s[0] = 0x01;
+						new DataView(s.buffer).setUint32(1, data.length, true);
+						new DataView(s.buffer).setUint32(5, crc, true);
+						await otaWrite(s);
+						r1 = await p;
+					} catch (e) {
+						addLog(`START 第 ${attempt} 次无应答（${e.message}），重试…`, 'warn', 'ota');
+						await sleep(300);
+					}
+				}
+				if (!r1) throw new Error('START 无应答');
+				if (r1[1] !== 0) throw new Error('START 被拒: ' + (OTA_ST_TEXT[r1[1]] || r1[1]));
+				addLog('START 已接受，开始传输', 'ok', 'ota');
+
+				// DATA
+				const total = data.length;
+				let off = 0;
+				let lastMark = 0;
+				let lastT = performance.now();
+				otaErr = null;
+				let pkt = new Uint8Array(4 + chunk);
+				pkt[0] = 0x02;
+				let resyncs = 0;
+				while (off < total) {
+					const n = Math.min(chunk, total - off);
+					pkt[1] = off & 0xFF;
+					pkt[2] = (off >> 8) & 0xFF;
+					pkt[3] = (off >> 16) & 0xFF;
+					pkt.set(data.subarray(off, off + n), 4);
+					// 每包都 await 到 ATT 响应再发下一包：固件要求 offset 严格递增，
+					// 丢包会被直接拒（0x82 = 乱序），比"快一点"重要。
+					try {
+						await otaWrite(n === chunk ? pkt : pkt.slice(0, 4 + n), 4000);
+					} catch (e) {
+						// MTU 比 QUERY 报的小（安卓个别机型协商到 185 之类）：降包继续，
+						// 不要整包重来 —— 固件只认 offset 连续，换包长是允许的。
+						if (isMtuError(e) && chunk > OTA_CHUNK_SAFE) {
+							chunk = Math.max(OTA_CHUNK_SAFE, chunk >> 1);
+							otaMaxChunk = chunk;
+							pkt = new Uint8Array(4 + chunk);
+							pkt[0] = 0x02;
+							addLog(`包太大，OTA 降到 ${chunk} 字节/包，从 ${off} 字节处继续`, 'warn', 'ota');
+							continue;
+						}
+						throw e;
+					}
+					if (otaErr !== null) {
+						const code = otaErr;
+						otaErr = null;
+						// 乱序 = 某一包丢了。回读设备真实进度后从那里续传，
+						// 比把 500 多包全部重发划算得多。
+						if (code === 4 && ++resyncs <= 5) {
+							const st = await otaQuery(true);
+							if (!st) throw new Error('数据包乱序，且回读进度失败');
+							if (st.written >= total) { off = st.written; break; }
+							if (st.written !== off) {
+								addLog(`丢包，重同步：设备已收 ${st.written} 字节（本地 ${off}），从该处续传`, 'warn', 'ota');
+								off = st.written;
+								continue;
+							}
+						}
+						throw new Error('数据包被拒: ' + (OTA_ST_TEXT[code] || code)
+							+ `（offset ${off}）`);
+					}
+					off += n;
+					if (off - lastMark >= 4096 || off === total) {
+						lastMark = off;
+						const now = performance.now();
+						const rate = (off / ((now - t0) / 1000)) / 1024;
+						const pctv = off * 100 / total;
+						prog.value = pctv;
+						otaState(`传输中 ${off}/${total} 字节 (${pctv.toFixed(0)}%) · ${rate.toFixed(1)} KB/s`);
+						setStatus(`OTA 传输中 ${off}/${total} 字节 (${pctv.toFixed(0)}%) · ${rate.toFixed(1)} KB/s`);
+						if (now - lastT > 500) { lastT = now; }
+					}
+				}
+				const dt = (performance.now() - t0) / 1000;
+				addLog(`数据传完 ${total} 字节，用时 ${dt.toFixed(1)}s（${(total / dt / 1024).toFixed(1)} KB/s）`, 'ok', 'ota');
+
+				// FINISH：固件会回读整个暂存区重算 CRC（约 0.5 秒），超时给足
+				otaState('设备校验中（回读暂存区）…');
+				setStatus('设备正在回读暂存区校验…');
+				prog.value = 98;
+				const pf = otaArmQuiet(0x83, 20000, 'FINISH');
+				await otaWrite([0x03]);
+				const r3 = await pf;
+				if (r3[1] !== 0) throw new Error('校验失败: ' + (OTA_ST_TEXT[r3[1]] || r3[1]));
+
+				otaVerified = true;
+				prog.value = 100;
+				const cost = ((performance.now() - t0) / 1000).toFixed(1);
+				addLog(`✅ 镜像已写入并回读校验通过，总耗时 ${cost}s。确认供电稳定后点「执行 APPLY」`, 'ok', 'ota');
+				otaState(`校验通过（${cost}s）。APPLY 会擦写 0x0000，动手前先确认供电`);
+				setStatus(`OTA 校验通过，耗时 ${cost}s`, 'done');
+			} catch (e) {
+				addLog('OTA 失败: ' + (e.message || e), 'err', 'ota');
+				otaState('失败：' + (e.message || e));
+				setStatus('OTA 失败：' + (e.message || e), 'err');
+				prog.value = 0;
+			} finally {
+				otaBusy = false;
+				repainting = false;
+				refreshConnUI();
+				updateOtaButtons();
+			}
+		}
+
+		// 等设备把 OTA 状态页的「完成」那次刷新画完再 APPLY。
+		// 0x0B 的 [7] = epd_update_state：0 空闲 / 2 刷新中 / 3 窗口刷新。
+		// v4.2.35 起进度/完成帧走 MCU 快刷（~1.7 s）；只有从彩色场景刚进
+		// OTA 时的首帧还是一次 OTP 整刷（~27 s）。连续两次读到 0 才算稳
+		// （避免正好读在两次刷新之间的空隙上），70 秒上限两种路径都够。
+		async function waitOtaPanelIdle(maxSec) {
+			const limit = (maxSec || 70) * 1000;
+			const t0 = performance.now();
+			let idle = 0, last = -1;
+			while (performance.now() - t0 < limit) {
+				let b = null;
+				try { b = await readStatusOnce(8000, true); } catch (e) { await sleep(400); continue; }
+				if (!b) continue;
+				const state = DIAG.u8(b, 'state', 0);
+				if (state === 0) {
+					if (++idle >= 2) {
+						addLog('完成页已画完（' + ((performance.now() - t0) / 1000).toFixed(0) + ' s）', 'ok', 'ota');
+						return;
+					}
+				} else {
+					idle = 0;
+					if (state !== last) {
+						addLog('等设备画完成页（state=' + state + '）…', 'info', 'ota');
+						last = state;
+					}
+				}
+				await sleep(800);
+			}
+			addLog('等面板超时，直接 APPLY（完成页可能被截断）', 'warn', 'ota');
+		}
+
+		async function otaApply() {
+			if (!otaVerified) { addLog('APPLY：镜像还没通过校验', 'err', 'ota'); return; }
+			const ok = confirm('APPLY 会把暂存镜像写进 0x0000 并立刻重启。\n\n'
+				+ '这一步是「边擦边写」，中途断电设备就起不来了，只能用 SWS 重烧救回。\n'
+				+ '确认供电稳定（别在电池快没电时做）？');
+			if (!ok) return;
+			otaBusy = true;
+			updateOtaButtons();
+			try {
+				currentTag = 'ota';
+				// 先把设备的「完成页」等出来再 APPLY。v4.2.35 起 0x01 画 0% 首帧，
+				// 传输中每个进度帧只 ~1.7 秒（MCU 快刷波形），FINISH 后必画完成页。
+				// 从彩色场景进入时首帧仍是一次 ~27 秒 OTP 整刷，用来清掉红色。
+				// APPLY 会立刻覆盖 0x0000 并重启，面板还在刷的话那一页就看不到。
+				await waitOtaPanelIdle(70);
+				const p = otaArmQuiet(0x85, 8000, 'APPLY');
+				await otaWrite([0x05], 3000);
+				const r = await p;
+				if (r[1] !== 0) throw new Error('APPLY 被拒: ' + (OTA_ST_TEXT[r[1]] || r[1]));
+				addLog('APPLY 已接受，设备正在拷贝并重启（约 2~4 秒），之后需要重新连接', 'ok', 'ota');
+				otaState('APPLY 已提交，等待设备重启');
+				setStatus('APPLY 已提交，设备重启中，稍后重新连接', 'done');
+				otaVerified = false;
+				document.getElementById('ota_prog').value = 100;
+			} catch (e) {
+				// APPLY 时固件会关中断擦写，ATT 响应常常回不来，这不算失败
+				addLog('APPLY 未收到应答（' + (e.message || e) + '），设备可能已经在重启', 'warn', 'ota');
+				otaState('不确定：设备可能已重启，等 5 秒后重新连接看看');
+			} finally {
+				otaBusy = false;
+				updateOtaButtons();
+			}
+		}
+
+		window.onload = () => {
+			const canvas = document.getElementById('canvas');
+			const ctx = canvas.getContext('2d');
+			ctx.fillStyle = '#fff';
+			ctx.fillRect(0, 0, canvas.width, canvas.height);
+			setupDrawing();
+			tickLocalClock();
+			setInterval(tickLocalClock, 1000);
+			refreshConnUI();
+			updateLastSceneLabel();
+			renderDrift();
+			calPreview();          // 「几天 / 几秒」-> ppm 的实时换算
+			// 「自上次对时」一直在走，定期重画一次（只改文本，不重建 DOM）
+			setInterval(renderDrift, 15000);
+
+			ttLoad();
+			ttBuildEditor();
+			ttRender();
+
+			// 恢复上次停留的功能页（刷新 / 重连后不用重新找）；
+			// URL 带 #time / #ota 等 hash 时以 hash 为准，方便直接把某个功能发给别人
+			let tab = 'time';
+			try { tab = localStorage.getItem('ble420_tab') || 'time'; } catch (e) { }
+			const hash = (location.hash || '').replace('#', '');
+			if (TABS.indexOf(hash) >= 0) tab = hash;
+			showTab(tab);
+
+			addLog('控制台就绪：选「连接设备」开始，左侧切换功能，日志常驻右侧', 'ok', 'sys');
+		};
+	</script>
+
+	<!-- 串口烧录页接线。单独成一个 script 块：既复用 sws_flasher.js，又不改动
+	     check_stream_page.mjs / check_ota_page.mjs 抽取的「第一个内联脚本」。 -->
+	<script>
+	'use strict';
+	(function () {
+		const $ = id => document.getElementById(id);
+
+		function swsLog(msg, level) {
+			// addLog / escHtml / setStatus 都定义在上面的主脚本里（同一全局作用域）
+			addLog(msg, level || '', 'flash');
+		}
+		function swsProgress(pct, text, kind) {
+			const bar = $('sws_prog'), st = $('sws_state');
+			if (bar) {
+				bar.classList.toggle('err', kind === 'err');
+				if (pct >= 0) bar.value = Math.max(0, Math.min(100, pct));
+			}
+			if (st) {
+				st.textContent = text || '';
+				st.className = 'ota-state' + (kind === 'done' ? ' done' : kind === 'err' ? ' err' : '');
+			}
+			if (kind === 'done' || kind === 'err')
+				setStatus('串口烧录 · ' + escHtml(text || ''), kind === 'done' ? 'done' : 'err');
+		}
+		function swsState(s) {
+			const pill = $('sws_pill');
+			if (pill) {
+				pill.dataset.state = s.busy ? 'busy' : (s.opened ? 'on' : 'off');
+				pill.textContent = s.busy ? '正在烧录…' : (s.opened ? '串口已连接' : '未连接');
+			}
+			const port = $('sws_port_btn');
+			if (port) { port.textContent = s.opened ? '关闭串口' : '打开串口'; port.disabled = s.busy; }
+			['sws_baud', 'sws_atime', 'sws_file'].forEach(id => {
+				const el = $(id);
+				if (el) el.disabled = id === 'sws_baud' ? (s.opened || s.busy) : s.busy;
+			});
+			const set = (id, on) => { const el = $(id); if (el) el.disabled = !on; };
+			set('sws_write_btn', s.opened && s.hasImage && !s.busy);
+			set('sws_unlock_btn', s.opened && !s.busy);
+			set('sws_erase_btn', s.opened && !s.busy);
+			set('sws_reset_btn', s.opened && !s.busy);
+			const abort = $('sws_abort_btn');
+			if (abort) abort.disabled = !s.busy;
+		}
+		function swsImage(info) {
+			const el = $('sws_info');
+			if (!el) return;
+			if (!info.ok) {
+				el.className = 'ota-info bad';
+				el.innerHTML = '<b>' + escHtml(info.name || '未选择') + '</b><br>' + escHtml(info.err);
+				swsProgress(0, '固件不可用', 'err');
+				return;
+			}
+			el.className = 'ota-info good';
+			el.innerHTML = '<b>' + escHtml(info.name) + '</b><br>' + info.size +
+				' 字节 (0x' + info.size.toString(16).toUpperCase() + ') · CRC32 <b>0x' +
+				('00000000' + info.crc.toString(16).toUpperCase()).slice(-8) +
+				'</b><br>启动头 TLNK ✓ · 需擦写 ' + info.sectors + ' 个 4 KB 扇区';
+			swsProgress(0, '镜像已就绪，可以写入', 'idle');
+		}
+
+		const flasher = new window.SWSFlasher({
+			log: swsLog,
+			progress: swsProgress,
+			state: swsState,
+			image: swsImage,
+			getBaud: () => Number($('sws_baud').value),
+			getActivation: () => Number($('sws_atime').value)
+		});
+		window.swsFlasher = flasher;   // 便于控制台里手动调试
+
+		window.swsTogglePort = async function () {
+			if (flasher.opened) await flasher.close();
+			else await flasher.open();
+		};
+		window.swsPickFile = function () {
+			const f = $('sws_file').files[0];
+			if (!f) { swsImage({ ok: false, err: '未选择文件' }); return; }
+			f.arrayBuffer()
+				.then(b => flasher.setImage(new Uint8Array(b), f.name))
+				.catch(e => swsLog('读取文件失败：' + (e.message || e), 'err'));
+		};
+		$('sws_file').addEventListener('click', function () { this.value = ''; });
+
+		window.swsLoadBuilt = async function () {
+			try {
+				const r = await fetch('../Firmware/WZBZ.bin', { cache: 'no-store' });
+				if (!r.ok) throw new Error('HTTP ' + r.status);
+				flasher.setImage(new Uint8Array(await r.arrayBuffer()), 'Firmware/WZBZ.bin');
+			} catch (e) {
+				swsLog('读不到 Firmware/WZBZ.bin（' + (e.message || e) +
+					'）：file:// 打开时请点「选择文件」手动挑，或把目录放到 localhost 下再试', 'warn');
+			}
+		};
+		// 直接复用「固件升级」页已经校验过的镜像，省得同一份 .bin 选两次
+		window.swsUseOtaImage = function () {
+			if (typeof otaImage === 'undefined' || !otaImage) {
+				swsLog('OTA 页还没有载入镜像，请先到「固件升级」页选择 .bin', 'warn');
+				return;
+			}
+			flasher.setImage(otaImage, otaImageName || 'OTA 镜像');
+			swsLog('已复用「固件升级」页的镜像', 'ok');
+		};
+
+		window.swsWrite = function () {
+			if (!flasher.image) { swsLog('请先选择固件', 'err'); return; }
+			if (!confirm('将把 ' + flasher.image.length + ' 字节写入 0x000000，覆盖现有固件。\n' +
+				'写入中途断电或拔线会变砖，只能用本页重烧救回。确认继续？')) return;
+			return flasher.write();
+		};
+		window.swsUnlock = function () {
+			if (!confirm('解除 Flash 写保护（0x01 状态寄存器清零）。通常只有写入失败时才需要。确认继续？')) return;
+			return flasher.unlock();
+		};
+		window.swsErase = function () {
+			if (!confirm('全片擦除会抹掉固件、0x76000 的 MAC、0x77000 的射频校准和 0x78100 的设置记录。\n' +
+				'擦完后设备无法启动，必须立刻重烧固件。确认继续？')) return;
+			return flasher.erase();
+		};
+		window.swsReset = function () { return flasher.reset(); };
+		window.swsAbort = function () { flasher.abort(); };
+
+		window.addEventListener('load', function () {
+			swsState({ opened: false, busy: false, hasImage: false });
+			if (!('serial' in navigator))
+				swsLog('当前浏览器没有 Web Serial；「串口烧录」需要电脑版 Chrome / Edge', 'warn');
+			evtRenderRows();
+			evtFillSlots();
+		});
+	})();
+	</script>
+</body>
+</html>
