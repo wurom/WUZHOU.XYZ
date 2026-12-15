@@ -225,12 +225,12 @@
         <div class="card">
           <div class="ic">🔄</div>
           <h3>BLE OTA + SWS 救砖</h3>
-          <p>140 KB 镜像蓝牙推送约 30 秒，暂存区回读校验通过才 APPLY；连不上时用串口 SWS 从 <code>0x000000</code> 整片写入。</p>
+          <p>141 KB 镜像蓝牙推送约 30 秒，暂存区回读校验通过才 APPLY；连不上时用串口 SWS 从 <code>0x000000</code> 整片写入。</p>
         </div>
         <div class="card">
           <div class="ic">💾</div>
           <h3>掉电保存</h3>
-          <p>当前页、每周起始、10 个节日与 6 个显示位置、走时与温度校准值各带 CRC，升级不丢设置。</p>
+          <p>当前页、每周起始、10 个节日与 6 个显示位置、省电选项、走时与温度校准值各带 CRC，升级不丢设置。</p>
         </div>
       </div>
 
@@ -240,10 +240,10 @@
           <tr><td class="k">主控</td><td>TLSR8359，24 MHz，64 KB RAM，超级循环、无堆</td></tr>
           <tr><td class="k">面板</td><td>SSD1683，4.2 英寸 400×300 黑白红三色电子纸</td></tr>
           <tr><td class="k">存储</td><td>板载 SPI Flash；应用镜像上限 0x40000（256 KB），课程表与节日位图独立扇区保存</td></tr>
-          <tr><td class="k">刷新</td><td>OTP 三色整刷 24~30 秒；真局刷约 1.7 秒、只刷黑面。时钟页每分钟局刷、每小时整刷。</td></tr>
+          <tr><td class="k">刷新</td><td>OTP 三色整刷 24~30 秒；真局刷约 1.7 秒、只刷黑面。时钟页每分钟局刷；整刷间隔 1~12 h 可配（默认 2 h），不刷时段内整刷与局刷全停。</td></tr>
           <tr><td class="k">走时</td><td>醒着用 16M 晶振、睡眠用 32K RC，两段 ppm 修正；0xE7 回包 bit7 标记开机后尚未对时。</td></tr>
-          <tr><td class="k">蓝牙</td><td>自定义 GATT，广播名 <code>WZBZ_XXXX</code>，MTU 247（240 B/包），协议 ABI 15</td></tr>
-          <tr><td class="k">当前版本</td><td>v1.0.0，镜像 139964 B，zlib CRC32 <code>0xeba572c2</code></td></tr>
+          <tr><td class="k">蓝牙</td><td>自定义 GATT，广播名 <code>WZBZ_XXXX</code>，MTU 247（240 B/包），协议 ABI 18</td></tr>
+          <tr><td class="k">当前版本</td><td>v1.1.0，镜像 141368 B，zlib CRC32 <code>0x8a60a77b</code></td></tr>
         </tbody>
       </table>
 
@@ -281,16 +281,16 @@
           </div>
           <p class="dl-desc">
             同一个 <code>.bin</code> 既可在「固件升级」页走 BLE OTA，也可在「串口烧录」页从 <code>0x000000</code> 写入。
-            启动头为 TLNK，139964 B，zlib CRC32 <code>0xeba572c2</code>；APPLY 后需重新对时。
+            启动头为 TLNK，141368 B，zlib CRC32 <code>0x8a60a77b</code>；APPLY 后需重新对时。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.0</span>
-            <span class="dl-tag">ABI 15</span>
-            <span class="dl-tag">139 KB</span>
-            <span class="dl-tag">更新于 2026-12-07</span>
+            <span class="dl-tag">v1.1.0</span>
+            <span class="dl-tag">ABI 18</span>
+            <span class="dl-tag">141 KB</span>
+            <span class="dl-tag">更新于 2026-12-14</span>
           </div>
-          <a class="dl-btn" href="WZBZ_v1.0.0.bin" download>⬇ 下载固件镜像</a>
-          <div class="dl-file">WZBZ_v1.0.0.bin</div>
+          <a class="dl-btn" href="WZBZ_v1.1.0.bin" download>⬇ 下载固件镜像</a>
+          <div class="dl-file">WZBZ_v1.1.0.bin</div>
         </div>
         <div class="dl-card">
           <div class="dl-info">
@@ -323,13 +323,18 @@
         </thead>
         <tbody>
           <tr>
+            <td class="name">v1.1.0</td>
+            <td class="k">2026-12-14</td>
+            <td>省电选项（0xEB）：整刷间隔 1~12 h、不刷时段（整刷与局刷全停，可自动切到万年历，万年历跨天照常翻页）、停止广播时段、广播间隔 1~5 s、状态灯间隔或关闭、充电时局刷电量；内置节日标签改为「自定节日」；修复电量与温度采样后 SAR ADC 未关闭导致的常驻耗电（约 4.8 mAh/天）；OTA 进度帧节流至 2~3 帧。</td>
+          </tr>
+          <tr>
             <td class="name">v1.0.0</td>
             <td class="k">2026-12-07</td>
             <td>六页界面（信息 / 时钟 / 万年历 / 课程表 / 倒计时 / 图片）；农历节气与节日，高考 / 春节 + 10 个自定节日（5 字名字、6 个显示位置，万年历页以红点标注）；万年历星期表头与网格可选星期一或星期日开头（0xEA）；课程表网页下发、手机推图、两段走时校准与温度校准、BLE OTA 与 SWS 救砖。</td>
           </tr>
         </tbody>
       </table>
-      <div class="note">协议 ABI 15，可由 0xFE 回读确认。OTA / 断电重启后请先对时，再做走时采样或校准。</div>
+      <div class="note">协议 ABI 18，可由 0xFE 回读确认。OTA / 断电重启后请先对时，再做走时采样或校准。</div>
 </div>
 <p>&#169;2021–<script>document.write((new Date()).getFullYear());</script> by Joe</p>
       </section>

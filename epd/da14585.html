@@ -322,7 +322,7 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
                 <button data-p="4" disabled>倒计时</button>
                 <button data-p="5" disabled>挪车电话</button>
               </div>
-              <span class="hint">0 号设备信息页可看固件版本、面板尺寸、LP 时钟源与对时状态；5 号挪车页的号码在「挪车号码」页修改。OTA 或图片传输进行中时，设备会拒绝切页并回一条 WARN 日志。</span>
+              <span class="hint">0 号设备信息页可看固件版本、面板尺寸、LP 时钟源与对时状态，右侧是微信赞赏码；5 号挪车页的号码在「挪车号码」页修改。OTA 或图片传输进行中时，设备会拒绝切页并回一条 WARN 日志。</span>
             </div>
             <div class="field">
               <label>连接后自动对时</label>
@@ -404,6 +404,68 @@ table.spec td.mono{font-family:var(--mono);font-size:11px;word-break:break-all}
               <span class="hint">时钟页底行左右、倒计页的大数字和右下，各自独立选一项；某项没设置时屏上显示「未设」。节气不再显示。</span>
             </div>
           </div>
+        </div>
+
+        <div class="card">
+          <h3>省电选项</h3>
+          <p class="sub">
+            屏幕刷新与蓝牙广播的节奏都在这里，写入后掉电保存、立即生效。
+            <b>默认值与改动前完全一致</b>（整点整刷、688 ms 广播、不设时段），不动就不会有任何变化。
+            屏上内容的电子墨水本身不耗电，真正耗电的是「刷屏波形」和「广播事件」——
+            这两件事的频率就是下面这几个数。
+          </p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
+            <div class="field"><label>周期全刷间隔（洗残影）</label>
+              <select id="pwrPeriod">
+                <option value="0">不做周期全刷</option>
+                <option value="30">30 分钟</option>
+                <option value="60" selected>1 小时（默认）</option>
+                <option value="120">2 小时</option>
+                <option value="180">3 小时</option>
+                <option value="360">6 小时</option>
+                <option value="720">12 小时</option>
+                <option value="1440">24 小时</option>
+              </select>
+              <span class="hint">整屏重画一次，把局刷累积的淡影洗掉。只在时钟页执行，间隔越长越省电、残影越明显。</span>
+            </div>
+            <div class="field"><label>不刷时段（这段时间屏上什么都不动）</label>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="number" id="pwrOffS" value="0" min="0" max="23" placeholder="起">
+                <span>→</span>
+                <input type="number" id="pwrOffE" value="0" min="0" max="24" placeholder="止">
+              </div>
+              <label style="display:flex;gap:6px;align-items:center;margin-top:6px;font-weight:normal">
+                <input type="checkbox" id="pwrOffPage"> 此段切到万年历
+              </label>
+              <span class="hint">整刷与局刷都不做。两个数相同 = 不启用，例：0 → 7。勾上「切到万年历」时进时段自动切页、出时段切回时钟（该页除跨天外本来就不刷）。</span>
+            </div>
+            <div class="field"><label>蓝牙广播间隔</label>
+              <select id="pwrAdv">
+                <option value="200">200 ms（最好连）</option>
+                <option value="400">400 ms</option>
+                <option value="688" selected>688 ms（默认，原厂节奏）</option>
+                <option value="1000">1000 ms</option>
+                <option value="1500">1500 ms</option>
+                <option value="2000">2000 ms</option>
+                <option value="3000">3000 ms</option>
+                <option value="5000">5000 ms（最省电，连接要多等几秒）</option>
+              </select>
+              <span class="hint">越长越省电（688 ms → 5 s 约降到 1/7），但被发现越慢。上限封在 5 s：10 s 实测极难连上。要「几乎不耗电」用下面的停播时段。</span>
+            </div>
+            <div class="field"><label>停止广播时段（这段时间连不上）</label>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input type="number" id="pwrAdvOffS" value="0" min="0" max="23" placeholder="起">
+                <span>→</span>
+                <input type="number" id="pwrAdvOffE" value="0" min="0" max="24" placeholder="止">
+              </div>
+              <span class="hint">两个数相同 = 不启用。例：0 → 6 表示凌晨完全不广播，最省电；这段时间网页找不到设备，到点自动恢复。<b>最多 23 小时，必须留 1 小时在广播</b>，否则复位后再也连不上。</span>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button class="btn primary" id="btnPwrApply" disabled>应用省电选项</button>
+            <button class="btn" id="btnPwrDefaults" disabled>恢复默认</button>
+          </div>
+          <span class="hint" id="pwrHint">尚未从设备读取。连上后会自动回读当前十项。</span>
         </div>
 
         <div class="card">
@@ -744,6 +806,7 @@ const CMD = {TIME_SET:0x10,TIME_QUERY:0x11,STATUS:0x12,PAGE:0x20,
              UI_OPTS:0x30,GAOKAO:0x31,PHONE_SET:0x32,PHONE_QUERY:0x33,
              IMPORTANT:0x34,TICK_CAL:0x35,SETTINGS:0x36,TICK_CAL_IDLE:0x37,
              COUNT_SET:0x38,COUNT_SLOTS:0x39,COUNT_QUERY:0x3A,
+             PWR_SET:0x3B,PWR_QUERY:0x3C,
              REBOOT:0x40,PING:0x7F};
 /* 倒计项目：下标就是固件 calendar.h 的 ESL_CAL_ITEM_*，也是 0xC6 帧的
    字段顺序。改顺序必须同步固件与 tools/check_protocols.py。 */
@@ -926,7 +989,7 @@ function setConnected(on){
   const ids=['btnSyncQuick','btnRefresh','btnPing','btnReboot','btnSync','btnManualSync',
              'btnTimeQuery','btnGaokao','btnBirthSet','btnBirthClear',
              'btnAnnivSet','btnAnnivClear','btnSlots','btnResumeClock','btnTimeQuery',
-             'btnPhoneWrite','btnPhoneRead','btnPhonePage'];
+             'btnPhoneWrite','btnPhoneRead','btnPhonePage','btnPwrApply','btnPwrDefaults'];
   ids.forEach(id=>{ const e=$(id); if(e) e.disabled=!on||!S.ready.con; });
   $('pageSeg').querySelectorAll('button').forEach(b=>b.disabled=!on||!S.ready.con);
   ['optInvert','optGrid','optHour12','optSegFont','optHideBar'].forEach(id=>$(id).disabled=!on||!S.ready.con);
@@ -1011,6 +1074,9 @@ async function connect(){
      * 倒计日期与四个显示槽位。旧固件不回 0xC6，主机就保持「未设置」。 */
     await sendCmd(CMD.SETTINGS,0,0,8,0,'读取设置快照');
     await sendCmd(CMD.COUNT_QUERY,0,0,0,0,'读取倒计配置');
+    /* 省电选项（0xC7）：十项都在这一帧里。旧固件不回它，表单就保持
+       出厂默认值，用户一眼能看出「这版固件没有该功能」。 */
+    await sendCmd(CMD.PWR_QUERY,0,0,0,0,'读取省电选项');
     /* 两项兜底默认关闭：连接瞬间连发「对时 + 补写号码」会排两次整刷，
      * 屏幕连闪两下，现场极易被误认成设备重启。即便用户主动勾上，
      * 也串行执行并留出一次整刷的间隔，不与首帧渲染抢 BLE 栈。 */
@@ -1090,6 +1156,7 @@ function onConsoleNotify(ev){
   else if(v[0]===0xC3) applyPhoneFrame(v);
   else if(v[0]===0xC5) applySettings(v);
   else if(v[0]===0xC6) applyCount(v);
+  else if(v[0]===0xC7) applyPwr(v);
   else if(v[0]===0xC2){
     const names=['DEBUG','INFO','WARN','ERROR'];
     const lv=names[v[1]&3]||'INFO';
@@ -1200,6 +1267,118 @@ function applySettings(v){
       ' 底栏='+((v[5]&UI_BIT.HIDEBAR)?'隐藏':'显示')+
       ' tick='+(tickUs/1000).toFixed(3)+' ms'+
       ' load_rc='+v[6]+' 落盘 ok/fail='+v[7]+'/'+v[8]+(v[9]?' 待落盘':''));
+}
+
+/* ============================== 省电选项（0x3B 写 / 0x3C 读 / 0xC7 回帧）
+   十项的顺序在固件 settings.h 的 esl_pwr_t、console.h 的 0x3B 载荷、
+   这里的数组三处必须完全一致；改一处不改另两处会让「时段」整体错位一格，
+   而屏上只会表现为「设了不生效」，很难查。
+
+   时段的约定：起 == 止 表示不启用；起 > 止 表示跨午夜（23 → 6）。
+   固件端 esl_pwr_hour_in() 就是这么判的，网页不要自己另算一套。 */
+const PWR_DEFAULT = [60,0,0,0,0,688,0,0];   /* 分钟 / 不刷时段起止 / 标志 / 保留 / 广播 ms / 停止广播起止 */
+
+function pwrOption(sel, value, text){
+  const e=$(sel), s=String(value);
+  if(!e) return;
+  if(!e.querySelector('option[value="'+s+'"]')){
+    const o=document.createElement('option');
+    o.value=s; o.textContent=text||(s+' 分钟');
+    e.appendChild(o);
+  }
+  e.value=s;
+}
+/* 0xC7 回帧：1..2 周期、3/4 不刷时段（整刷+局刷）、5 附加标志（bit0 切万年历）、
+   6 保留、7..8 广播（设定值）、9/10 停止广播、
+   11..12 空口真正生效的广播毫秒（0 = 旧固件不回读）。 */
+function applyPwr(v){
+  const per=rd16(v,1), adv=rd16(v,7), eff=rd16(v,11);
+  const flags=v[5]&1;
+  const bat=v.length>13?v[13]:0xFF, mv=v.length>15?rd16(v,14):0;
+  const fl=v.length>17?rd16(v,16):0, mode=v.length>18?v[18]:0,
+        rc=v.length>19?v[19]:0;
+  S.pwr={period:per, offS:v[3], offE:v[4], flags,
+         adv, advS:v[9], advE:v[10], eff, bat, mv, fl, mode, rc};
+  pwrOption('pwrPeriod', per, per+' 分钟');
+  $('pwrOffS').value=v[3]; $('pwrOffE').value=v[4];
+  $('pwrOffPage').checked=!!flags;
+  pwrOption('pwrAdv', adv, adv+' ms');
+  $('pwrAdvOffS').value=v[9];  $('pwrAdvOffE').value=v[10];
+  /* 设定值和空口值差 100 ms 以上 = 「设了不生效」：固件没在每次开广播前
+     重刷间隔（SDK 会从 user_adv_conf 的 687.5 ms 重填）。这条提示直接
+     指出病因，比让用户猜「是不是耗电没变」有用得多。 */
+  const split = eff && Math.abs(eff-adv)>100;
+  $('pwrHint').textContent=(split?'⚠ 设定 '+adv+' ms，空口实际 '+eff+
+    ' ms（固件未在每次开广播前重刷间隔）：':'设备当前：')+
+    (per?('每 '+per+' 分钟整刷'):'不做周期全刷')+'，广播 '+adv+' ms'+
+    (eff?'（空口 '+eff+' ms）':'')+
+    (v[3]===v[4]?'，不刷时段未启用':'，'+v[3]+'→'+v[4]+' 点不刷'+
+      (flags?'（切万年历）':''))+
+    (v[9]===v[10]?'，广播不停':'，停播 '+v[9]+'→'+v[10]+' 点')+
+    '。电量 '+(bat===0xFF?'未知':bat+'%（'+mv+' mV）')+
+    /* 电量和分钟跳变同在 s==0 那一秒采样，所以「图标没动」先看这里：
+       百分比没跨档时局刷本来就不会发生（1% ≈ 3 mV）；次数/失败码能
+       区分「刷新没跑」和「读数没跨档」。 */
+    (fl?('，累计局刷 '+fl+' 次'+(mode===2?'（搭分钟刷）':mode===1?'（单独刷）':'')+
+         (rc?'，上次失败码 '+rc:'')):'')+
+    (bat===0xFF?'':'（变了才会局刷右上角）');
+}
+
+/* 0x3B 是扩展帧：byte3 = 载荷长度，4..13 = 十项。不走 sendCmd ——
+   它的 4 字节 arg 装不下十项，硬塞会写出半套配置（全刷改了、广播没改）。 */
+async function sendPwr(p){
+  if(!S.ready.con||!S.ch.conCmd) throw new Error('Console 服务未就绪');
+  const b=new Uint8Array(CMD_LEN);
+  b[0]=CMD.PWR_SET; b[1]=0x43; b[2]=0x31;
+  b[3]=10;
+  for(let i=0;i<10;i++) b[4+i]=p[i]&0xFF;
+  await S.ch.conCmd.writeValueWithResponse(b);
+  return b;
+}
+function pwrCollect(){
+  const per=parseInt($('pwrPeriod').value,10)||0;
+  const adv=parseInt($('pwrAdv').value,10)||688;
+  const hs=(id,min,max)=>{
+    let v=parseInt($(id).value,10);
+    if(isNaN(v)) v=min;
+    if(v<min) v=min; if(v>max) v=max;
+    return v;
+  };
+  const p=[per&0xFF, (per>>8)&0xFF,
+           hs('pwrOffS',0,23), hs('pwrOffE',0,24),
+           $('pwrOffPage').checked?1:0, 0,
+           adv&0xFF, (adv>>8)&0xFF,
+           hs('pwrAdvOffS',0,23),  hs('pwrAdvOffE',0,24)];
+  if(per<0||per>1440) throw new Error('周期全刷间隔必须在 0..1440 分钟之间');
+  /* 上界 5000 是实测拐点（规范允许 10.24 s，但真机 10 s 时极难连上），
+     固件 0x3B 也按这个数校验；写超了固件回 ERR_RANGE，页面先拦一道。 */
+  if(adv<32||adv>5000) throw new Error('广播间隔必须在 32..5000 ms 之间（再长会很难连上）');
+  /* 停播时段最多 23 小时，必须留至少 1 小时在广播：一旦盖满整天，复位后
+     设备再也不广播，网页和命令行都找不到它（蓝牙是唯一调试通道）。
+     固件 0x3B 也按同一条规则拒收，这里先给人话提示。 */
+  const xS=p[8], xE=p[9];
+  const span=(xS===xE)?0:((xS<xE)?(xE-xS):(24-xS+xE));
+  if(span>23) throw new Error('停止广播时段最多 23 小时，必须至少留 1 小时在广播（否则设备再也连不上）');
+  return p;
+}
+async function pwrApply(){
+  const p=pwrCollect();
+  await sendPwr(p);
+  const per=p[0]|(p[1]<<8), adv=p[6]|(p[7]<<8);
+  log('INFO','PWR','省电选项已写入：'+(per?('每 '+per+' 分钟整刷'):'不做周期全刷')+
+      '，广播 '+adv+' ms'+
+      (p[2]===p[3]?'，不刷时段未启用':'，'+p[2]+'→'+p[3]+' 点不刷'+
+        (p[4]?'（切万年历）':''))+
+      (p[8]===p[9]?'，广播不停':'，停播 '+p[8]+'→'+p[9]+' 点'));
+  $('pwrHint').textContent='已写入并从设备回读了十项；掉电后保持。';
+}
+async function pwrDefaults(){
+  pwrOption('pwrPeriod', PWR_DEFAULT[0], PWR_DEFAULT[0]+' 分钟');
+  $('pwrOffS').value=PWR_DEFAULT[1]; $('pwrOffE').value=PWR_DEFAULT[2];
+  $('pwrOffPage').checked=false;
+  pwrOption('pwrAdv', PWR_DEFAULT[5], PWR_DEFAULT[5]+' ms');
+  $('pwrAdvOffS').value=PWR_DEFAULT[6];  $('pwrAdvOffE').value=PWR_DEFAULT[7];
+  await pwrApply();
 }
 
 /* 0xC6 倒计配置：1..3 高考、4..6 生日、7..9 纪念日、10..13 四个槽位。
@@ -2031,6 +2210,8 @@ function bind(){
   $('btnAnnivSet').onclick=()=>setCount(2).catch(e=>log('ERROR','HOST',e.message));
   $('btnAnnivClear').onclick=()=>clearCount(2).catch(e=>log('ERROR','HOST',e.message));
   $('btnSlots').onclick=()=>setSlots().catch(e=>log('ERROR','HOST',e.message));
+  $('btnPwrApply').onclick=()=>pwrApply().catch(e=>log('ERROR','HOST',e.message));
+  $('btnPwrDefaults').onclick=()=>pwrDefaults().catch(e=>log('ERROR','HOST',e.message));
 
   /* 对时 */
   $('btnSync').onclick=()=>syncTime().catch(e=>log('ERROR','HOST',e.message));

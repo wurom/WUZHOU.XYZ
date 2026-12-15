@@ -243,9 +243,10 @@
           <tr><td class="k">存储</td><td>512 KB SPI flash，双 bank 布局，升级只写非运行 bank</td></tr>
           <tr><td class="k">面板</td><td>HINK-E0213A41-FPC（IL3897）104×212 物理 / 212×104 横屏；兼容 OPM021B1（IL3895 / SSD1673A）122×250，按 flash 里的板级记录自动切换</td></tr>
           <tr><td class="k">刷新策略</td><td>分钟变化局部刷新；切页、跨天、对时、升级结果走双遍整刷；周期性整刷只在时钟页的整点发生</td></tr>
+          <tr><td class="k">省电</td><td>周期整刷间隔 0–1440 分钟可调；可设「不刷时段」，整刷与分钟局刷一并静默，可选该时段自动切到万年历、出时段切回时钟；蓝牙广播间隔 32 ms–5 s，另有每日停播时段（至少保留 1 小时广播）；充电时电量图标走局部刷新</td></tr>
           <tr><td class="k">走时</td><td>外部 32.768 kHz 晶振，时基取自晶振的硬件计数，连接态与断开态同源，不存在「两套节拍」需要切换；日差不做任何调整通常只有几秒，网页工具里直接填 ppm 目标值就能把速率校到这块板的晶振上。校准值与时间一并掉电保存</td></tr>
           <tr><td class="k">蓝牙</td><td>一个自定义 GATT 服务，7 条特征分管 升级 / 图像 / 状态 / 对时 / 命令；广播名 <code>WZHM213_XXXX</code>（MAC 后四位），多台同款可区分</td></tr>
-          <tr><td class="k">固件体积</td><td>当前构建 76 196 B（约 74 KB），占 19 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
+          <tr><td class="k">固件体积</td><td>当前构建 78 620 B（约 77 KB），占 20 个 4 KB 扇区，协议上限 25 扇区仍有余量</td></tr>
         </tbody>
       </table>
 
@@ -288,13 +289,13 @@
             需要用 SWD / 烧录器整片写入，不走蓝牙。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.3</span>
+            <span class="dl-tag">v1.0.4</span>
             <span class="dl-tag">512 KB · 整片</span>
             <span class="dl-tag">含 bootloader</span>
-            <span class="dl-tag">更新于 2026-12-02</span>
+            <span class="dl-tag">更新于 2026-12-14</span>
           </div>
-          <a class="dl-btn" href="HM2.13_v1.0.3_full.bin" download>⬇ 下载整片镜像</a>
-          <div class="dl-file">HM2.13_v1.0.3_full.bin</div>
+          <a class="dl-btn" href="HM2.13_v1.0.4_full.bin" download>⬇ 下载整片镜像</a>
+          <div class="dl-file">HM2.13_v1.0.4_full.bin</div>
         </div>
         <div class="dl-card">
           <div class="dl-info">
@@ -304,18 +305,18 @@
             </div>
           </div>
           <p class="dl-desc">
-            只含应用层，19 个 4 KB 扇区、约 76 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
+            只含应用层，20 个 4 KB 扇区、约 77 KB。用<a href="da14585.html">网页工具</a>的 OTA 页
             或命令行经蓝牙写入非运行 bank，不动 bootloader 与正在运行的固件；中途断电仍启动旧版本。
             日常升级用这个，不用拆机、不用接线。
           </p>
           <div class="dl-meta">
-            <span class="dl-tag">v1.0.3</span>
-            <span class="dl-tag">76 KB · 19 扇区</span>
+            <span class="dl-tag">v1.0.4</span>
+            <span class="dl-tag">77 KB · 20 扇区</span>
             <span class="dl-tag">蓝牙推送</span>
-            <span class="dl-tag">更新于 2026-12-02</span>
+            <span class="dl-tag">更新于 2026-12-14</span>
           </div>
-          <a class="dl-btn alt" href="HM2.13_v1.0.3_ota.eslota" download>⬇ 下载 OTA 包</a>
-          <div class="dl-file">HM2.13_v1.0.3_ota.eslota</div>
+          <a class="dl-btn alt" href="HM2.13_v1.0.4_ota.eslota" download>⬇ 下载 OTA 包</a>
+          <div class="dl-file">HM2.13_v1.0.4_ota.eslota</div>
         </div>
       </div>
       <div class="note">
@@ -329,6 +330,11 @@
           <tr><th>版本</th><th>日期</th><th>变更</th></tr>
         </thead>
         <tbody>
+          <tr>
+            <td class="name">v1.0.4</td>
+            <td class="k">2026-12-14</td>
+            <td>新增省电选项：整刷间隔、不刷时段（整刷与局刷一并静默，可选此时段自动切到万年历）、广播间隔 32 ms–5 s、每日停播时段。修复广播间隔设了不生效（重开广播退回 688 ms）、电量图标不刷新（变化被分钟局刷吞掉）；充电电量改走局部刷新，回读里给出百分比 / 毫伏 / 局刷次数；电量读数加滑动平均与档位滞回，不再在档位边界来回跳。</td>
+          </tr>
           <tr>
             <td class="name">v1.0.3</td>
             <td class="k">2026-12-02</td>

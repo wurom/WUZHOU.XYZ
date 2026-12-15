@@ -75,6 +75,7 @@
 	</script>
 <script>
 
+/* web_tools/sws_flasher.js — 内联副本；协议以源文件为准，检查脚本靠这行确认「引擎已内联」 */
 (function (root) {
 	'use strict';
 
@@ -667,13 +668,13 @@ const DIAG_LAYOUT = {
       "name": "birth_month",
       "index": 35,
       "type": "u8",
-      "desc": "重要日月 1..12，0 = 未设置（0xE4 写入）；历法见 [41] bit5"
+      "desc": "节日一的月 1..12，0 = 未设置（0xE4 写入）；历法见 [41] bit5"
     },
     {
       "name": "birth_day",
       "index": 36,
       "type": "u8",
-      "desc": "重要日日：农历 1..30（非闰月）/ 公历 1..31（2/29 在平年按 2/28 计算），历法见 [41] bit5"
+      "desc": "节日一的日：农历 1..30（非闰月）/ 公历 1..31（2/29 在平年按 2/28 计算），历法见 [41] bit5"
     },
     {
       "name": "cd_label",
@@ -703,7 +704,7 @@ const DIAG_LAYOUT = {
       "name": "cfg_flags",
       "index": 41,
       "type": "bits",
-      "desc": "bit0 重要日已设置 / bit1 温度已采样 / bit2 设置待写入 flash / bit3 VEB 在 300..1200 有效窗口 / bit4 持久化场景与当前显示场景不同 / bit5 重要日为公历（0 = 农历，需 v4.2.32 / ABI 9） / bit6 名字位图 CRC 通过（0 = 正在显示内置「重要」，需重发 0xE9）"
+      "desc": "bit0 节日一已设置 / bit1 温度已采样 / bit2 设置待写入 flash / bit3 VEB 在 300..1200 有效窗口 / bit4 持久化场景与当前显示场景不同 / bit5 节日一为公历（0 = 农历，需 v4.2.32 / ABI 9） / bit6 名字位图 CRC 通过（0 = 正在显示内置「自定节日」，需重发 0xE9）"
     },
     {
       "name": "boot_scene",
@@ -1774,7 +1775,7 @@ function intToHex(intIn, bytes=4) {
 	<div class="tb-meta">
 		<span class="meta-chip"><b>SSD1683</b> 400 × 300</span>
 		<span class="meta-chip"><b>黑白红</b> 三色</span>
-		<span class="meta-chip"><b>ABI 15</b> 协议</span>
+		<span class="meta-chip"><b>ABI 18</b> 协议</span>
 		<span class="meta-chip"><b>BLE</b> OTA / SWS</span>
 	</div>
 </header>
@@ -2116,7 +2117,75 @@ function intToHex(intIn, bytes=4) {
 				</div>
 				<details class="hint">
 					<summary></summary>
-					<div>10 个自定节日，每年重复，支持公历/农历；名字最多 5 字，位图下发，留空显示「重要」。小行超过 2 字自动省略「还有」，不截名字。6 个位置各自选高考 / 春节 / 自定节日。</div>
+					<div>10 个自定节日，每年重复，支持公历/农历；名字最多 5 字，位图下发，留空显示「自定节日」。小行超过 2 字自动省略「还有」，不截名字。6 个位置各自选高考 / 春节 / 自定节日。</div>
+				</details>
+			</div>
+
+			<div class="group-head"><span>04</span><b>省电</b><i>整刷间隔 · 静默时段 · 广播节奏</i></div>
+			<div class="card">
+				<div class="card-head">
+					<h2>省电选项</h2>
+					<span class="hintline">0xEB · 断电保留</span>
+				</div>
+				<div class="toolbar" style="flex-wrap:wrap; gap:10px;">
+					<label>整刷间隔
+						<select id="pw-full-h" data-conn disabled>
+							<option value="1">每 1 小时</option>
+							<option value="2">每 2 小时</option>
+							<option value="3">每 3 小时</option>
+							<option value="4">每 4 小时</option>
+							<option value="6">每 6 小时</option>
+							<option value="8">每 8 小时</option>
+							<option value="12">每 12 小时</option>
+						</select>
+					</label>
+					<label>广播间隔
+						<select id="pw-adv-s" data-conn disabled>
+							<option value="1">1 秒（最快被发现）</option>
+							<option value="2">2 秒</option>
+							<option value="3">3 秒</option>
+							<option value="4">4 秒</option>
+							<option value="5">5 秒（最省）</option>
+						</select>
+					</label>
+					<label title="仅在插着充电器、电量百分比变化时，时钟页补一次 1.7 s 黑面局刷；三色页没有局刷波形"><input type="checkbox" id="pw-charge" data-conn disabled> 充电时局刷电量</label>
+					<label title="蓝 = 广播中，绿 = 已连接；每次只闪一下。0 = 整条灯带不亮（夜间用）；停止广播时段内没有广播，灯也自动不亮">状态灯
+						<select id="pw-led" data-conn disabled>
+							<option value="0">关闭</option>
+							<option value="3">每 3 秒</option>
+							<option value="5">每 5 秒</option>
+							<option value="10">每 10 秒（默认）</option>
+							<option value="30">每 30 秒</option>
+							<option value="60">每 60 秒</option>
+						</select>
+					</label>
+				</div>
+				<div class="toolbar" style="margin-top:10px; flex-wrap:wrap; gap:10px;">
+					<label>不刷时段
+						<select id="pw-nofull-s" data-conn disabled></select>
+						~
+						<select id="pw-nofull-e" data-conn disabled></select>
+					</label>
+					<label title="时段开始时把屏幕切到万年历（静态三色页），时段结束再切回原来的页面；切换各需一次 24~30 s 整刷"><input type="checkbox" id="pw-auto-cal" data-conn disabled> 此段切到万年历</label>
+					<span class="hintline">整刷与局刷都停，画面完全冻结</span>
+				</div>
+				<div class="toolbar" style="margin-top:8px; flex-wrap:wrap; gap:10px;">
+					<label>停止广播时段
+						<select id="pw-adv-off-s" data-conn disabled></select>
+						~
+						<select id="pw-adv-off-e" data-conn disabled></select>
+					</label>
+					<span class="hintline">仅未连接时生效；时段内搜不到，已连链路不掉；<b>最多 23 小时</b>（至少留 1 小时可连）</span>
+				</div>
+				<div class="toolbar" style="margin-top:12px; flex-wrap:wrap; gap:8px;">
+					<button class="secondary" data-conn onclick="readPower()" disabled>读取 0xEB</button>
+					<button data-conn onclick="setPower()" disabled>写入 0xEB</button>
+					<button class="ghost" onclick="clearPowerWindows()">关闭全部时段</button>
+					<span id="pw-state" class="hintline">未读取</span>
+				</div>
+				<details class="hint">
+					<summary></summary>
+					<div><b>不刷时段</b>内整刷与局刷全停，画面完全冻结（夜里最省电）。勾上「此段切到万年历」后：进入时切到万年历、时段结束切回原页面（各一次 24~30 s 整刷）；万年历本身每天只重绘一次，所以<b>跨过午夜会照常翻一页</b>，其余时间完全静止。不勾则彻底冻结，画面停在进入那一刻，连日期也不变——想让夜里看到的是新的一天，就勾上它。起止小时相同 = 关闭该时段；起 &gt; 止表示跨午夜（如 22 ~ 6）。窗口是本地墙钟小时，整刷间隔按 0 点对齐。整刷间隔越长残影越明显；停广播时段内设备搜不到，要改设置得等时段结束或断电重启，所以固件把上限卡在 23 小时——至少留 1 小时能连上，网页下超前就会拦下。充电局刷只对时钟页有效。状态灯 0 = 关闭，其余为两次闪烁的间隔（蓝 = 广播中，绿 = 已连接；停止广播时段内自动不亮）。</div>
 				</details>
 			</div>
 		</section>
@@ -2435,7 +2504,7 @@ function intToHex(intIn, bytes=4) {
 			if (cmd >= 0x05 && cmd <= 0x0C) return 'img';
 			if (cmd === 0x0D || cmd === 0xDD || cmd === 0xE1 || cmd === 0xE2 ||
 			    cmd === 0xE4 || cmd === 0xE6 || cmd === 0xE7 || cmd === 0xEA ||
-			    cmd === 0xFB) return 'time';
+			    cmd === 0xEB || cmd === 0xFB) return 'time';
 			if (cmd === 0xE8) return 'tt';
 			if (cmd === 0xE9) return 'evt';
 			return 'sys';
@@ -2654,14 +2723,14 @@ function intToHex(intIn, bytes=4) {
 				? ` · 开机场景 ${cfg.bootScene}（当前显示 ${cfg.displayScene}）` : '';
 			// [41] bit6 (v1.2.2 / ABI 14) = the 0xE9 name bitmaps in flash passed
 			// their CRC. 0 while slot 0 HAS a date means the deck is drawing the
-			// built-in 「重要」 instead of the uploaded name: the bitmap only
+			// built-in 「自定节日」 instead of the uploaded name: the bitmap only
 			// exists in this browser, so the tag can never rebuild it and the
 			// only fix is to push 0xE9 again. bit0 tells "a name is expected"
 			// apart from "this tag never had one", which is also bit6 = 0.
 			const nameBad = (cfg.flags & 0x01) && !(cfg.flags & 0x40)
-				? ' · 名字位图失效（正在显示内置「重要」），请重新下发' : '';
+				? ' · 名字位图失效（正在显示内置「自定节日」），请重新下发' : '';
 			el.textContent = `设备当前值：${temp}（VEB ${cfg.veb} mV） · 校准偏移 `
-				+ `${(cfg.offset / 10).toFixed(1)} °C · 重要日 ${birth} · 主目标 ${target}`
+				+ `${(cfg.offset / 10).toFixed(1)} °C · 节日一 ${birth} · 主目标 ${target}`
 				+ `${boot}${pending}${nameBad}`;
 		}
 
@@ -2775,16 +2844,16 @@ function intToHex(intIn, bytes=4) {
 			if (st.preInit === 0 && st.postInit === 1) {
 				warn += '  ← EPD_init() 把 BUSY 拉高了：RST 被按住，面板在复位里（旧固件）';
 			}
-			// [41] bit6：名字位图 CRC。0 且槽 0 有日期 = 底部读数正在画「重要」，
+			// [41] bit6：名字位图 CRC。0 且槽 0 有日期 = 底部读数正在画「自定节日」，
 			// 而位图只在浏览器里，标签自己修不回来 —— 这是「节日倒计又变回重要」
 			// 唯一能在主机侧提前看到的信号，必须显式报出来。
 			const nameLost = st.cfg && (st.cfg.flags & 0x01) && !(st.cfg.flags & 0x40);
 			if (nameLost) {
-				warn += '  ← 名字位图 CRC 失败：底部读数显示内置「重要」，点「下发到设备」重发 0xE9';
+				warn += '  ← 名字位图 CRC 失败：底部读数显示内置「自定节日」，点「下发到设备」重发 0xE9';
 			}
 			const evtStateEl = document.getElementById('evt-state');
 			if (nameLost && evtStateEl) {
-				evtStateEl.textContent = '设备里的名字位图已失效（底部显示「重要」），请点「下发到设备」重发';
+				evtStateEl.textContent = '设备里的名字位图已失效（底部显示「自定节日」），请点「下发到设备」重发';
 			}
 
 			// rx 是本次上电后累计送进面板的字节数（0x05 开新会话时清零）。
@@ -4106,6 +4175,140 @@ function intToHex(intIn, bytes=4) {
 			await waitRepaint('万年历重新排版', 26);
 		}
 
+		// ---- 省电选项（0xEB, settings v5）--------------------------------
+		// [EB] -> [EB, full_h, nofull_s, nofull_e, nomin_s, nomin_e, adv_s,
+		//         adv_off_s, adv_off_e, flags, led_s]（11 B）
+		// [EB, 10 个选项] -> [EB,0]
+		// 窗口起止小时相同 = 关闭该窗口；起 > 止表示跨午夜（22 ~ 6）。
+		// 固件校验是"全有或全无"：任何一字节越界都回 NAK 4，一个字节都不写。
+		const PW_HOUR_IDS = ['pw-nofull-s', 'pw-nofull-e',
+		                     'pw-adv-off-s', 'pw-adv-off-e'];
+		let curPower = null;
+
+		function pwBuildHours() {
+			for (const id of PW_HOUR_IDS) {
+				const el = document.getElementById(id);
+				if (!el || el.options.length) continue;
+				for (let h = 0; h < 24; h++) {
+					const o = document.createElement('option');
+					o.value = String(h);
+					o.textContent = (h < 10 ? '0' + h : '' + h) + ' 时';
+					el.appendChild(o);
+				}
+				el.value = '0';
+			}
+		}
+
+		function pwNum(id) {
+			const el = document.getElementById(id);
+			return el ? (Number(el.value) || 0) : 0;
+		}
+
+		function pwWin(a, b) {
+			if (a === b) return '关闭';
+			const span = ((b - a + 24) % 24);
+			return `${a} ~ ${b} 时（${span} 小时）`;
+		}
+
+		// 停广播时段最多 23 小时（至少留 1 小时可连）：设备没有按键，窗口一旦
+		// 覆盖整天就只能拔电重启。起止相同 = 关闭，所以「24 小时」根本发不出去。
+		const PW_ADV_OFF_MAX_H = 23;
+
+		function pwSpan(a, b) {
+			return a === b ? 0 : ((b - a + 24) % 24);
+		}
+
+		function renderPower(p) {
+			curPower = p;
+			pwBuildHours();
+			const fh = document.getElementById('pw-full-h');
+			if (fh) fh.value = String(p.fullH);
+			const adv = document.getElementById('pw-adv-s');
+			if (adv) adv.value = String(p.advS);
+			const ch = document.getElementById('pw-charge');
+			if (ch) ch.checked = !!(p.flags & 1);
+			const ac = document.getElementById('pw-auto-cal');
+			if (ac) ac.checked = !!(p.flags & 2);
+			const led = document.getElementById('pw-led');
+			if (led) {
+				// 只列常用值；设备里若是别的秒数，补一个临时选项显示出来。
+				const want = String(p.ledS);
+				if (![...led.options].some(o => o.value === want)) {
+					const o = document.createElement('option');
+					o.value = want; o.textContent = `每 ${want} 秒`;
+					led.appendChild(o);
+				}
+				led.value = want;
+			}
+			const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+			set('pw-nofull-s', p.nofullS); set('pw-nofull-e', p.nofullE);
+
+			set('pw-adv-off-s', p.aoS); set('pw-adv-off-e', p.aoE);
+			const st = document.getElementById('pw-state');
+			if (st) {
+				st.textContent = `当前：整刷每 ${p.fullH} 小时 · 广播 ${p.advS} 秒`
+					+ ` · 不刷 ${pwWin(p.nofullS, p.nofullE)}`
+					+ `${(p.flags & 2) ? '（切万年历）' : ''}`
+					+ ` · 停广播 ${pwWin(p.aoS, p.aoE)}`
+					+ ` · 状态灯 ${p.ledS ? '每 ' + p.ledS + ' 秒' : '关闭'}`;
+			}
+		}
+
+		async function readPower() {
+			if (!epdCharacteristic) return;
+			await bleWrite(0xEB);
+		}
+
+		async function setPower() {
+			const fullH = Number(document.getElementById('pw-full-h').value) || 1;
+			const advS = Number(document.getElementById('pw-adv-s').value) || 1;
+			// 先挡掉「几乎整天不广播」：固件也会回 NAK 4，但页面先说清楚。
+			const aoS = pwNum('pw-adv-off-s');
+			const aoE = pwNum('pw-adv-off-e');
+			const aoSpan = pwSpan(aoS, aoE);
+			if (aoSpan > PW_ADV_OFF_MAX_H) {
+				addLog(`停止广播时段 ${aoS} ~ ${aoE} 时 = ${aoSpan} 小时，超过 ${PW_ADV_OFF_MAX_H} 小时上限：`
+					+ '设备没有按键，至少得留 1 小时可连。请缩短或改成起止相同（= 关闭）。', 'err', 'time');
+				const st = document.getElementById('pw-state');
+				if (st) st.textContent = `停止广播时段 ${aoSpan} 小时，超过 ${PW_ADV_OFF_MAX_H} 小时上限，未下发。`;
+				return;
+			}
+			const ledS = Number(document.getElementById('pw-led').value) || 0;
+			// bit0 充电局刷 / bit1 不刷时段自动切万年历
+			const flags = (document.getElementById('pw-charge').checked ? 1 : 0)
+				| (document.getElementById('pw-auto-cal').checked ? 2 : 0);
+			const vals = [fullH,
+				pwNum('pw-nofull-s'), pwNum('pw-nofull-e'),
+				0, 0,   // 废弃字段（ABI 18：两段合并成「不刷时段」）
+				advS,
+				pwNum('pw-adv-off-s'), pwNum('pw-adv-off-e'),
+				flags,
+				ledS];
+			if (!(await bleWrite(0xEB, vals))) return;
+			// 立刻按刚发的值显示；设备回 [EB,0] 后还会用真值再刷一次。
+			renderPower({
+				fullH, advS, flags: vals[8], ledS,
+				nofullS: vals[1], nofullE: vals[2],
+				aoS: vals[6], aoE: vals[7]
+			});
+			addLog(`省电选项已下发 0xEB：整刷 ${fullH} h · 广播 ${advS} s`, 'up', 'time');
+			if (aoSpan >= 23)
+			{
+				addLog(`注意：停止广播 ${aoS} ~ ${aoE} 时只剩 1 小时可连（${aoE} 点前后），`
+					+ '这段时间内连不上只能等或断电重启', 'warn', 'time');
+			}
+		}
+
+		function clearPowerWindows() {
+			// 两个窗口（不刷时段 / 停广播时段）全部 0/0（= 关闭），其余选项保持当前值
+			pwBuildHours();
+			for (const id of PW_HOUR_IDS) {
+				const el = document.getElementById(id);
+				if (el) el.value = '0';
+			}
+			setPower();
+		}
+
 		// 0xFB / 0xE4 are accepted on BOTH characteristics; this page only
 		// opens the EPD one. Both handlers in firmware share ble_cmd_common().
 		async function calibrateTemp() {
@@ -4418,7 +4621,7 @@ function intToHex(intIn, bytes=4) {
 
 						const bm = evtNameBits(e.name);
 						if (!bm.w) {
-							// 名字清空：只丢位图，日期保留（固件画「重要」）
+							// 名字清空：只丢位图，日期保留（固件画「自定节日」）
 							if (!(await put([0x03, i, 0, 0, 0], `${label} 的名字`))) return;
 							continue;
 						}
@@ -4623,6 +4826,17 @@ function intToHex(intIn, bytes=4) {
 				// [EA, v] 万年历每星期起始：0 星期一 / 1 星期日
 				renderWeekStart(b[1]);
 				addLog(`⇐ 万年历每周起始：${b[1] ? '星期日' : '星期一'}为第一列`, 'down', 'time');
+			} else if (b[0] === 0xEB && b.length >= 11) {
+				// [EB, 10 个选项]：设备实际的省电配置（连上就读一次）
+				renderPower({
+					fullH: b[1], nofullS: b[2], nofullE: b[3],
+					nominS: 0, nominE: 0, advS: b[6],
+					aoS: b[7], aoE: b[8], flags: b[9], ledS: b[10]
+				});
+				addLog(`⇐ 省电选项：整刷每 ${b[1]} 小时 · 广播 ${b[6]} 秒`
+					+ ` · 状态灯 ${b[10] ? '每 ' + b[10] + ' 秒' : '关闭'}`, 'down', 'time');
+			} else if (b[0] === 0xEB && b.length === 2) {
+				addLog('⇐ 省电选项已写入（设置待主循环落盘）', 'ok', 'time');
 			} else if (b[0] === 0x8F) {
 				// 0x0F 的完成回执：缓冲里的那个 plane 已经写进面板 RAM。
 				// 只记时间戳，flushPlane() 靠它判断回执到没到（见那里的注释）。
@@ -4655,6 +4869,7 @@ function intToHex(intIn, bytes=4) {
 				refreshConnUI();
 				readDeviceTime(); // 连上就读一次，卡片里立刻显示设备时间
 				readWeekStart();  // 万年历第一列（老固件不回这条，下拉保持默认）
+				readPower();      // 省电选项（ABI 16 起；老固件静默不回）
 				probeFwStream(); // 顺便确认固件是不是"边收边写"版本
 				autoSyncTime();  // 连接后自动对时（复选框可关），不阻塞后面的初始化
 			}
@@ -5001,6 +5216,9 @@ function intToHex(intIn, bytes=4) {
 				}
 				if (!r1) throw new Error('START 无应答');
 				if (r1[1] !== 0) throw new Error('START 被拒: ' + (OTA_ST_TEXT[r1[1]] || r1[1]));
+				// 不在这里等首帧：从三色页进入 OTA 时固件会先做一次 OTP 整刷（24~30 s）
+				// 清红面，但它是异步的，主循环照常收数据。让传输与它重叠总时长最短
+				// （2026-12-13 定：更在意总时长）。代价是屏幕会多闪几下。
 				addLog('START 已接受，开始传输', 'ok', 'ota');
 
 				// DATA
@@ -5079,6 +5297,7 @@ function intToHex(intIn, bytes=4) {
 
 				otaVerified = true;
 				prog.value = 100;
+				otaState('校验通过；设备正在绘制完成页（约 2 s）…');
 				const cost = ((performance.now() - t0) / 1000).toFixed(1);
 				addLog(`✅ 镜像已写入并回读校验通过，总耗时 ${cost}s。确认供电稳定后点「执行 APPLY」`, 'ok', 'ota');
 				otaState(`校验通过（${cost}s）。APPLY 会擦写 0x0000，动手前先确认供电`);
@@ -5173,6 +5392,7 @@ function intToHex(intIn, bytes=4) {
 			updateLastSceneLabel();
 			renderDrift();
 			calPreview();          // 「几天 / 几秒」-> ppm 的实时换算
+			pwBuildHours();        // 省电选项的小时下拉
 			// 「自上次对时」一直在走，定期重画一次（只改文本，不重建 DOM）
 			setInterval(renderDrift, 15000);
 
