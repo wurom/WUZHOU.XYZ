@@ -992,12 +992,12 @@ const DIAG = (function (layout) {
 		button.danger:hover:not(:disabled) { background: #ffe7e5; border-color: #e9a9a3; }
 
 		label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
-		select, input[type=number] {
+		select, input[type=number], input[type=text] {
 			font: inherit; font-size: 12.5px; color: var(--ink);
 			padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
 			background: #fff; transition: border-color .15s, box-shadow .15s;
 		}
-		select:hover, input[type=number]:hover { border-color: var(--line-2); }
+		select:hover, input[type=number]:hover, input[type=text]:hover { border-color: var(--line-2); }
 		select:focus, input:focus { outline: none; border-color: #b9cdf3; box-shadow: 0 0 0 3px #eaf1fd; }
 		input[type=file] {
 			font: inherit; font-size: 12px; color: var(--ink-2); max-width: 100%;
@@ -2088,6 +2088,24 @@ function intToHex(intIn, bytes=4) {
 				<div class="hintline" style="margin-top:6px;">换设备 / 清 flash / OTA 后点一次「重新下发」，补回记住的室温与节日（不重绘）。</div>
 			</div>
 
+			<!-- ---------- 蓝牙地址（改 MAC） ---------- -->
+			<div class="card">
+				<div class="card-head">
+					<h2>蓝牙地址（改 MAC）</h2>
+					<span class="hintline">0xE5 · 写 flash 后自动重启</span>
+				</div>
+				<div class="toolbar" style="flex-wrap:wrap; gap:8px;">
+					<label>新地址 <input type="text" id="new-mac" placeholder="AA:BB:20:07:02:08"
+						data-remember="newMac" maxlength="23" spellcheck="false" autocomplete="off"
+						style="width:176px;font-family:ui-monospace,Consolas,monospace;text-transform:uppercase;"
+						oninput="macPreview()"></label>
+					<button class="secondary" data-conn id="mac-apply" onclick="changeMac()" disabled>写入并重启</button>
+					<button class="ghost" type="button" onclick="macFillDefault()" title="填入固件在 MAC 被擦除时自动恢复的地址">填入默认</button>
+				</div>
+				<div id="mac-note" class="hintline" style="margin-top:8px;">六组十六进制，例如 AA:BB:20:07:02:08；广播名 = WZBZ_ + 地址后 3 字节。</div>
+				<div class="hintline" style="margin-top:6px;">改的是 0x76000 的公共 BLE 地址，其余扇区内容原样保留；写后回读校验，失败自动回滚。成功后设备自动重启，旧地址与配对缓存失效，需在系统蓝牙里「忘记设备」后用新广播名重新连接（搜索仍按 WZBZ_ 前缀）。全 00 / 全 FF / 首字节最低位为 1 的组播地址会被拒绝。</div>
+			</div>
+
 			<div class="group-head"><span>03</span><b>自定节日</b><i>10 个每年重复的节日 + 6 个显示位置</i></div>
 			<!-- ---------- 自定节日 ---------- -->
 			<div class="card">
@@ -2503,7 +2521,7 @@ function intToHex(intIn, bytes=4) {
 		function tagFor(cmd) {
 			if (cmd >= 0x05 && cmd <= 0x0C) return 'img';
 			if (cmd === 0x0D || cmd === 0xDD || cmd === 0xE1 || cmd === 0xE2 ||
-			    cmd === 0xE4 || cmd === 0xE6 || cmd === 0xE7 || cmd === 0xEA ||
+			    cmd === 0xE4 || cmd === 0xE5 || cmd === 0xE6 || cmd === 0xE7 || cmd === 0xEA ||
 			    cmd === 0xEB || cmd === 0xFB) return 'time';
 			if (cmd === 0xE8) return 'tt';
 			if (cmd === 0xE9) return 'evt';
@@ -4309,6 +4327,72 @@ function intToHex(intIn, bytes=4) {
 			setPower();
 		}
 
+		// ---- 蓝牙地址（改 MAC，0xE5）--------------------------------------
+		// [0xE5, m0..m5] 按打印顺序发 6 字节；固件写 flash 0x76000（LSB 优先），
+		// 回读校验通过后异步回 [0xE5, 0x00] 并重启（新地址/新广播名要重启后才生效）。
+		// 拒绝：全 00 / 全 FF / 组播（首字节 bit0=1），回 [0xEE, 0xE5, 0x04]。
+		// 广播名 = WZBZ_ + 地址后 3 字节，如 AA:BB:20:07:02:08 → WZBZ_070208。
+		let macBusy = false;
+		let macPendingName = '';
+
+		function macParse() {
+			const el = document.getElementById('new-mac');
+			const raw = ((el && el.value) || '').trim().replace(/\s+/g, '').replace(/[-.]/g, ':');
+			if (!raw) return { err: '请填写新地址，例如 AA:BB:20:07:02:08' };
+			const parts = raw.split(':');
+			if (parts.length !== 6 || parts.some(p => !/^[0-9a-fA-F]{1,2}$/.test(p))) {
+				return { err: '格式应为六组十六进制，例如 AA:BB:20:07:02:08' };
+			}
+			const bytes = parts.map(p => parseInt(p, 16));
+			if (bytes.every(v => v === 0x00)) return { err: '全 00 地址不可连接，已拒绝' };
+			if (bytes.every(v => v === 0xFF)) return { err: '全 FF 地址不可连接，已拒绝' };
+			if (bytes[0] & 0x01) return { err: '首字节最低位为 1 是组播地址，不能作为本机地址' };
+			const hex = bytes.map(v => v.toString(16).padStart(2, '0').toUpperCase()).join(':');
+			const name = 'WZBZ_' + bytes.slice(3).map(v => v.toString(16).padStart(2, '0').toUpperCase()).join('');
+			return { ok: true, bytes, hex, name };
+		}
+
+		function macPreview() {
+			const note = document.getElementById('mac-note');
+			if (!note) return;
+			const r = macParse();
+			if (r.ok) {
+				note.textContent = `将写入 ${r.hex} → 广播名 ${r.name}`;
+				note.style.color = '';
+			} else {
+				note.textContent = r.err;
+				note.style.color = '#b42318';
+			}
+		}
+
+		function macFillDefault() {
+			const el = document.getElementById('new-mac');
+			if (!el) return;
+			el.value = 'A4:C1:38:01:02:03';
+			el.dispatchEvent(new Event('change'));
+			macPreview();
+		}
+
+		async function changeMac() {
+			if (macBusy) { addLog('改 MAC 已发出，等设备回执并重启…', 'warn', 'time'); return; }
+			const r = macParse();
+			if (!r.ok) {
+				addLog('改 MAC 未发送：' + r.err, 'err', 'time');
+				macPreview();
+				return;
+			}
+			const cur = (bleDevice && bleDevice.name) ? bleDevice.name : '当前设备';
+			if (!confirm(`把设备 BLE 地址改为 ${r.hex}？\n\n`
+				+ `固件会备份并改写 0x76000 扇区，回读校验通过后设备自动重启（校验失败自动回滚旧地址）。\n`
+				+ `广播名将变为 ${r.name}，旧地址与配对记录随即失效；重启后请在系统蓝牙里「忘记设备」，再用 ${r.name} 重新连接。\n\n`
+				+ `当前连接：${cur}`)) return;
+			macBusy = true;
+			const ok = await bleWrite(0xE5, r.bytes);
+			if (!ok) { macBusy = false; return; }
+			macPendingName = r.name;
+			addLog(`已发送 0xE5 → ${r.hex}（广播名 ${r.name}）；等设备回 [E5,00] 后自动重启，请「忘记设备」后用新名字重连`, 'ok', 'time');
+		}
+
 		// 0xFB / 0xE4 are accepted on BOTH characteristics; this page only
 		// opens the EPD one. Both handlers in firmware share ble_cmd_common().
 		async function calibrateTemp() {
@@ -4812,6 +4896,7 @@ function intToHex(intIn, bytes=4) {
 					5: '条件未就绪（温度未采样、或 flash 扇区状态不允许写入）'
 				};
 				const why = NAK_WHY[b[2]] || `原因 ${b[2]}`;
+				if (b[1] === 0xE5) macBusy = false;
 				addLog(`⇐ 命令被拒: 0x${b[1].toString(16).padStart(2, '0')} · ${why}`, 'err', currentTag);
 			} else if (b[0] === 0xE9 && b.length >= 3) {
 				// [E9, sub, status]。一次「下发」最多 26 条（10 日期 + 10 名字位图
@@ -4837,6 +4922,15 @@ function intToHex(intIn, bytes=4) {
 					+ ` · 状态灯 ${b[10] ? '每 ' + b[10] + ' 秒' : '关闭'}`, 'down', 'time');
 			} else if (b[0] === 0xEB && b.length === 2) {
 				addLog('⇐ 省电选项已写入（设置待主循环落盘）', 'ok', 'time');
+			} else if (b[0] === 0xE5 && b.length >= 2) {
+				// [E5, 00]：地址已写入 flash 并回读校验通过，设备约 600 ms 后重启
+				if (b[1] === 0x00) {
+					const next = macPendingName ? `；请「忘记设备」后用 ${macPendingName} 重新连接` : '';
+					addLog(`⇐ 0xE5 已接受：MAC 已写入并校验通过，设备即将重启${next}`, 'ok', 'time');
+				} else {
+					addLog(`⇐ 0xE5 返回状态 ${b[1]}`, 'warn', 'time');
+					macBusy = false;
+				}
 			} else if (b[0] === 0x8F) {
 				// 0x0F 的完成回执：缓冲里的那个 plane 已经写进面板 RAM。
 				// 只记时间戳，flushPlane() 靠它判断回执到没到（见那里的注释）。
@@ -4921,6 +5015,8 @@ function intToHex(intIn, bytes=4) {
 		function disconnect() {
 			resetVariables();
 			repainting = false;
+			macBusy = false;
+			macPendingName = '';
 			addLog('已断开连接', 'warn', 'conn');
 			document.getElementById('connectbutton').innerHTML = '连接设备';
 			document.getElementById('devclock').textContent = '-- 未连接 --';
@@ -5393,6 +5489,7 @@ function intToHex(intIn, bytes=4) {
 			renderDrift();
 			calPreview();          // 「几天 / 几秒」-> ppm 的实时换算
 			pwBuildHours();        // 省电选项的小时下拉
+			macPreview();          // 改 MAC 输入的实时校验 / 广播名预览
 			// 「自上次对时」一直在走，定期重画一次（只改文本，不重建 DOM）
 			setInterval(renderDrift, 15000);
 
